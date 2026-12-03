@@ -9,13 +9,16 @@
 #ifndef LLVM_LIBC_SRC___SUPPORT_THREADS_CALLONCE_H
 #define LLVM_LIBC_SRC___SUPPORT_THREADS_CALLONCE_H
 
+#include "src/__support/macros/attributes.h" // LIBC_INLINE
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/optimization.h" // LIBC_LIKELY
 
-// Plaform specific routines, provides:
-// - OnceFlag definition
+// Platform specific routines, provides:
+// - CallOnceFlag definition
 // - callonce_impl::callonce_fastpath for fast path check
 // - callonce_impl::callonce_slowpath for slow path execution
+// - callonce_impl::NoopCallOnceGuard default guard policy
+// - callonce_impl::reset_after_abort for early-exit recovery
 #ifdef __linux__
 #include "src/__support/threads/linux/callonce.h"
 #else
@@ -23,12 +26,13 @@
 #endif
 
 namespace LIBC_NAMESPACE_DECL {
-template <class CallOnceCallback>
+template <class Guard = callonce_impl::NoopCallOnceGuard,
+          class CallOnceCallback>
 LIBC_INLINE int callonce(CallOnceFlag *flag, CallOnceCallback callback) {
   if (LIBC_LIKELY(callonce_impl::callonce_fastpath(flag)))
     return 0;
 
-  return callonce_impl::callonce_slowpath(flag, callback);
+  return callonce_impl::callonce_slowpath<Guard>(flag, callback);
 }
 } // namespace LIBC_NAMESPACE_DECL
 

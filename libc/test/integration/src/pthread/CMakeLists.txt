@@ -251,8 +251,11 @@ add_integration_test(
     libc.src.pthread.pthread_mutex_lock
     libc.src.pthread.pthread_mutex_unlock
     libc.src.pthread.pthread_create
+    libc.src.pthread.pthread_exit
     libc.src.pthread.pthread_join
     libc.src.__support.CPP.atomic
+    libc.src.__support.threads.callonce
+    libc.test.integration.src.__support.threads.thread_test_support
 )
 
 add_integration_test(

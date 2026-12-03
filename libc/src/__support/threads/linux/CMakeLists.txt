@@ -119,6 +119,9 @@ add_header_library(
     callonce.h
   DEPENDS
     .futex_utils
+    libc.src.__support.CPP.atomic
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
     libc.src.__support.macros.optimization
 )
 

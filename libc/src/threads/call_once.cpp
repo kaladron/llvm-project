@@ -10,6 +10,7 @@
 #include "src/__support/common.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/threads/callonce.h"
+#include "src/__support/threads/callonce_cleanup.h"
 
 #include <threads.h> // For once_flag and __call_once_func_t definitions.
 
@@ -17,7 +18,8 @@ namespace LIBC_NAMESPACE_DECL {
 
 LLVM_LIBC_FUNCTION(void, call_once,
                    (once_flag * flag, __call_once_func_t func)) {
-  callonce(reinterpret_cast<CallOnceFlag *>(flag), func);
+  callonce<callonce_impl::CleanupCallOnceGuard>(
+      reinterpret_cast<CallOnceFlag *>(flag), func);
 }
 
 } // namespace LIBC_NAMESPACE_DECL

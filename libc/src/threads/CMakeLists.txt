@@ -11,6 +11,7 @@ add_entrypoint_object(
   DEPENDS
     libc.include.threads
     libc.src.__support.threads.callonce
+    libc.src.__support.threads.callonce_cleanup
 )
 
 add_entrypoint_object(

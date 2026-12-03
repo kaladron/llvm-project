@@ -8,7 +8,9 @@
 
 #include "hdr/stdint_proxy.h" // uintptr_t
 #include "src/__support/CPP/atomic.h"
+#include "src/__support/threads/callonce.h"
 #include "src/pthread/pthread_create.h"
+#include "src/pthread/pthread_exit.h"
 #include "src/pthread/pthread_join.h"
 #include "src/pthread/pthread_mutex_destroy.h"
 #include "src/pthread/pthread_mutex_init.h"
@@ -16,8 +18,13 @@
 #include "src/pthread/pthread_mutex_unlock.h"
 #include "src/pthread/pthread_once.h"
 #include "test/IntegrationTest/test.h"
+#include "test/integration/src/__support/threads/thread_test_support.h"
 
 #include <pthread.h>
+
+static LIBC_NAMESPACE::CallOnceFlag *as_callonce_flag(pthread_once_t *flag) {
+  return reinterpret_cast<LIBC_NAMESPACE::CallOnceFlag *>(flag);
+}
 
 static constexpr unsigned int NUM_THREADS = 5;
 static LIBC_NAMESPACE::cpp::Atomic<unsigned int> thread_count;
@@ -28,6 +35,7 @@ static void pthread_once_func() { ++call_count; }
 static void *func(void *) {
   static pthread_once_t flag = PTHREAD_ONCE_INIT;
   ASSERT_EQ(LIBC_NAMESPACE::pthread_once(&flag, pthread_once_func), 0);
+  ASSERT_EQ(call_count, 1U);
 
   thread_count.fetch_add(1);
 
@@ -48,33 +56,39 @@ void call_from_5_threads() {
   for (unsigned int i = 0; i < NUM_THREADS; ++i) {
     void *retval;
     ASSERT_EQ(LIBC_NAMESPACE::pthread_join(threads[i], &retval), 0);
-    ASSERT_EQ(uintptr_t(retval), uintptr_t(0));
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(retval), uintptr_t(0));
   }
 
-  EXPECT_EQ(thread_count.val, 5U);
-  EXPECT_EQ(call_count, 1U);
+  ASSERT_EQ(thread_count.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE), 5U);
+  ASSERT_EQ(call_count, 1U);
 }
 
+static pthread_once_t sync_flag = PTHREAD_ONCE_INIT;
 static pthread_mutex_t once_func_blocker;
+static unsigned int synced_value;
 static void blocking_once_func() {
   LIBC_NAMESPACE::pthread_mutex_lock(&once_func_blocker);
+  synced_value = 42U;
   LIBC_NAMESPACE::pthread_mutex_unlock(&once_func_blocker);
 }
 
 static LIBC_NAMESPACE::cpp::Atomic<unsigned int> start_count;
 static LIBC_NAMESPACE::cpp::Atomic<unsigned int> done_count;
 static void *once_func_caller(void *) {
-  static pthread_once_t flag;
   start_count.fetch_add(1);
-  LIBC_NAMESPACE::pthread_once(&flag, blocking_once_func);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_once(&sync_flag, blocking_once_func), 0);
+  ASSERT_EQ(synced_value, 42U);
   done_count.fetch_add(1);
   return nullptr;
 }
 
-// Test the synchronization aspect of the pthread_once function.
-// This is not a fool proof test, but something which might be
-// useful when we add a flakiness detection scheme to UnitTest.
+// Verify pthread_once callers wait until the initialiser completes and observe
+// its writes.  Deterministic kernel FUTEX_WAIT parking and spurious-wake
+// resilience are verified in
+// libc/test/integration/src/__support/threads/callonce_spurious_wake_test.cpp.
 void test_synchronization() {
+  sync_flag = PTHREAD_ONCE_INIT;
+  synced_value = 0U;
   start_count = 0;
   done_count = 0;
 
@@ -82,7 +96,7 @@ void test_synchronization() {
   // Lock the blocking mutex so that the once func blocks.
   ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_lock(&once_func_blocker), 0);
 
-  pthread_t t1, t2;
+  pthread_t t1, t2, t3;
   ASSERT_EQ(
       LIBC_NAMESPACE::pthread_create(&t1, nullptr, once_func_caller, nullptr),
       0);
@@ -90,28 +104,85 @@ void test_synchronization() {
       LIBC_NAMESPACE::pthread_create(&t2, nullptr, once_func_caller, nullptr),
       0);
 
-  while (start_count.load() != 2)
-    ; // Spin until both threads start.
+  // Wait until one thread owns START and the second transitions it to WAITING.
+  LIBC_NAMESPACE::testing::wait_until_eq(
+      *as_callonce_flag(&sync_flag), LIBC_NAMESPACE::callonce_impl::WAITING);
+
+  // Launch a third caller while once_func_blocker is still held to contend
+  // against the already-WAITING flag.
+  ASSERT_EQ(
+      LIBC_NAMESPACE::pthread_create(&t3, nullptr, once_func_caller, nullptr),
+      0);
+  LIBC_NAMESPACE::testing::wait_until_eq(start_count, 3U);
 
   // Since the once func is blocked, the threads should not be done yet.
-  EXPECT_EQ(done_count.val, 0U);
+  ASSERT_EQ(done_count.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE), 0U);
 
-  // Unlock the blocking mutex so that the once func blocks.
+  // Unlock the blocking mutex so the callback finishes and wakes all waiters.
   ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_unlock(&once_func_blocker), 0);
 
   void *retval;
-  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t1, &retval), uintptr_t(0));
-  ASSERT_EQ(uintptr_t(retval), 0);
-  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t2, &retval), uintptr_t(0));
-  ASSERT_EQ(uintptr_t(retval), 0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t1, &retval), 0);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(retval), uintptr_t(0));
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t2, &retval), 0);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(retval), uintptr_t(0));
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t3, &retval), 0);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(retval), uintptr_t(0));
 
-  ASSERT_EQ(done_count.val, 2U);
+  ASSERT_EQ(done_count.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE), 3U);
 
   LIBC_NAMESPACE::pthread_mutex_destroy(&once_func_blocker);
+}
+
+// Verify pthread_once wires CleanupCallOnceGuard so pthread_exit inside
+// init_routine resets the flag and wakes a parked waiter. Detailed protocol
+// recovery tests live in libc/test/integration/src/__support/threads/.
+static pthread_once_t exit_flag = PTHREAD_ONCE_INIT;
+static LIBC_NAMESPACE::cpp::Atomic<unsigned int> exit_attempts{0U};
+static LIBC_NAMESPACE::cpp::Atomic<unsigned int> exit_done{0U};
+static LIBC_NAMESPACE::testing::Event exit_in_init;
+static LIBC_NAMESPACE::testing::Event exit_allow;
+
+static void exiting_once_func() {
+  if (exit_attempts.fetch_add(1U, LIBC_NAMESPACE::cpp::MemoryOrder::ACQ_REL) ==
+      0U) {
+    exit_in_init.signal();
+    exit_allow.wait();
+    LIBC_NAMESPACE::pthread_exit(reinterpret_cast<void *>(0x1234));
+  }
+  exit_done.fetch_add(1U, LIBC_NAMESPACE::cpp::MemoryOrder::ACQ_REL);
+}
+
+static void *exiting_caller(void *) {
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_once(&exit_flag, exiting_once_func), 0);
+  return reinterpret_cast<void *>(0x5678);
+}
+
+static void test_pthread_exit_in_init_wakes_waiter() {
+  pthread_t t1, t2;
+  ASSERT_EQ(
+      LIBC_NAMESPACE::pthread_create(&t1, nullptr, exiting_caller, nullptr), 0);
+  exit_in_init.wait();
+
+  ASSERT_EQ(
+      LIBC_NAMESPACE::pthread_create(&t2, nullptr, exiting_caller, nullptr), 0);
+  LIBC_NAMESPACE::testing::wait_until_eq(
+      *as_callonce_flag(&exit_flag), LIBC_NAMESPACE::callonce_impl::WAITING);
+
+  exit_allow.signal();
+
+  void *r1 = nullptr;
+  void *r2 = nullptr;
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t1, &r1), 0);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(r1), uintptr_t(0x1234));
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_join(t2, &r2), 0);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(r2), uintptr_t(0x5678));
+  ASSERT_EQ(exit_done.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE), 1U);
 }
 
 TEST_MAIN() {
   call_from_5_threads();
   test_synchronization();
+  test_pthread_exit_in_init_wakes_waiter();
   return 0;
 }

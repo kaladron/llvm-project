@@ -1,13 +1,21 @@
-//===-- Linux callonce fastpath -------------------------------------------===//
+//===----------------------------------------------------------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+///
+/// \file
+/// Linux implementation of callonce fast and slow paths.
+///
+//===----------------------------------------------------------------------===//
+
 #ifndef LLVM_LIBC_SRC___SUPPORT_THREADS_LINUX_CALLONCE_H
 #define LLVM_LIBC_SRC___SUPPORT_THREADS_LINUX_CALLONCE_H
 
+#include "src/__support/CPP/atomic.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/threads/linux/futex_utils.h"
 
@@ -20,35 +28,56 @@ static constexpr FutexWordType START = 0x11;
 static constexpr FutexWordType WAITING = 0x22;
 static constexpr FutexWordType FINISH = 0x33;
 
-// Avoid cmpxchg operation if the function has already been called.
-// The destination operand of cmpxchg may receive a write cycle without
-// regard to the result of the comparison.
-LIBC_INLINE bool callonce_fastpath(CallOnceFlag *flag) {
-  return flag->load(cpp::MemoryOrder::RELAXED) == FINISH;
+struct NoopCallOnceGuard {
+  LIBC_INLINE constexpr explicit NoopCallOnceGuard(CallOnceFlag *) {}
+};
+
+// Resets |flag| to NOT_CALLED and wakes all waiting callers if the active
+// initialiser exits early before finishing the callback.
+LIBC_INLINE void reset_after_abort(CallOnceFlag *flag) {
+  if (flag->exchange(NOT_CALLED, cpp::MemoryOrder::RELEASE) == WAITING)
+    flag->notify_all();
 }
 
-template <class CallOnceCallback>
-[[gnu::noinline, gnu::cold]] int callonce_slowpath(CallOnceFlag *flag,
-                                                   CallOnceCallback callback) {
+// Acquire ordering pairs with the release exchange to FINISH so callers on
+// weakly ordered architectures observe all writes made by the callback.
+LIBC_INLINE bool callonce_fastpath(CallOnceFlag *flag) {
+  return flag->load(cpp::MemoryOrder::ACQUIRE) == FINISH;
+}
 
-  auto *futex_word = reinterpret_cast<Futex *>(flag);
+template <class Guard = NoopCallOnceGuard, class CallOnceCallback>
+LIBC_NOINLINE LIBC_COLD int callonce_slowpath(CallOnceFlag *flag,
+                                              CallOnceCallback callback) {
+  FutexWordType status = NOT_CALLED;
+  do {
+    if (flag->compare_exchange_strong(status, START, cpp::MemoryOrder::ACQUIRE,
+                                      cpp::MemoryOrder::ACQUIRE)) {
+      {
+        Guard guard(flag);
+        callback();
+      }
+      if (flag->exchange(FINISH, cpp::MemoryOrder::RELEASE) == WAITING)
+        flag->notify_all();
+      return 0;
+    }
 
-  FutexWordType not_called = NOT_CALLED;
-
-  // The call_once call can return only after the called function |func|
-  // returns. So, we use futexes to synchronize calls with the same flag value.
-  if (futex_word->compare_exchange_strong(not_called, START)) {
-    callback();
-    auto status = futex_word->exchange(FINISH);
-    if (status == WAITING)
-      futex_word->notify_all();
-    return 0;
-  }
-
-  FutexWordType status = START;
-  if (futex_word->compare_exchange_strong(status, WAITING) || status == WAITING)
-    futex_word->wait(WAITING);
-
+    // Loop until FINISH is observed with acquire ordering so spurious futex
+    // wakeups cannot return before the callback completes. If the active
+    // initialiser resets the flag back to NOT_CALLED (for example, when
+    // init_routine exits early via pthread_exit or thrd_exit), exit the wait
+    // loop so the outer CAS retries and a waiting thread takes over
+    // initialisation.
+    while (status != FINISH && status != NOT_CALLED) {
+      if (status == START) {
+        if (!flag->compare_exchange_strong(status, WAITING,
+                                           cpp::MemoryOrder::ACQUIRE,
+                                           cpp::MemoryOrder::ACQUIRE))
+          continue;
+      }
+      flag->wait(WAITING);
+      status = flag->load(cpp::MemoryOrder::ACQUIRE);
+    }
+  } while (status != FINISH);
   return 0;
 }
 } // namespace callonce_impl

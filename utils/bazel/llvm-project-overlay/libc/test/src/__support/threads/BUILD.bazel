@@ -21,6 +21,20 @@ libc_test(
 )
 
 libc_test(
+    name = "callonce_test",
+    srcs = ["callonce_test.cpp"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//libc/src/__support/CPP:atomic",
+        "//libc/src/__support/CPP:scope",
+        "//libc/src/__support/threads:callonce",
+    ],
+)
+
+libc_test(
     name = "raw_mutex_test",
     srcs = ["linux/raw_mutex_test.cpp"],
     deps = [
