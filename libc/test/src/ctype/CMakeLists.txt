@@ -147,7 +147,23 @@ add_libc_test(
   SRCS
     tolower_test.cpp
   DEPENDS
+    libc.src.__support.CPP.span
     libc.src.ctype.tolower
+)
+
+add_libc_test(
+  tolower_l_test
+  SUITE
+    libc-ctype-tests
+  SRCS
+    tolower_l_test.cpp
+  DEPENDS
+    libc.hdr.locale_macros
+    libc.src.__support.CPP.scope
+    libc.src.__support.CPP.span
+    libc.src.ctype.tolower_l
+    libc.src.locale.freelocale
+    libc.src.locale.newlocale
 )
 
 add_libc_test(
@@ -157,5 +173,21 @@ add_libc_test(
   SRCS
     toupper_test.cpp
   DEPENDS
+    libc.src.__support.CPP.span
     libc.src.ctype.toupper
+)
+
+add_libc_test(
+  toupper_l_test
+  SUITE
+    libc-ctype-tests
+  SRCS
+    toupper_l_test.cpp
+  DEPENDS
+    libc.hdr.locale_macros
+    libc.src.__support.CPP.scope
+    libc.src.__support.CPP.span
+    libc.src.ctype.toupper_l
+    libc.src.locale.freelocale
+    libc.src.locale.newlocale
 )

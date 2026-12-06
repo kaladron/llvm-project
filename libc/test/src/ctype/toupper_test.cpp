@@ -1,9 +1,14 @@
-//===-- Unittests for toupper----------------------------------------------===//
+//===----------------------------------------------------------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+//===----------------------------------------------------------------------===//
+///
+/// \file
+/// Unittests for toupper.
+///
 //===----------------------------------------------------------------------===//
 
 #include "src/__support/CPP/span.h"
@@ -29,9 +34,9 @@ static_assert(
     sizeof(UPPER_ARR) == sizeof(LOWER_ARR),
     "There must be the same number of uppercase and lowercase letters.");
 
-int span_index(int ch, LIBC_NAMESPACE::cpp::span<const char> arr) {
+constexpr int span_index(int ch, LIBC_NAMESPACE::cpp::span<const char> arr) {
   for (size_t i = 0; i < arr.size(); ++i)
-    if (static_cast<int>(arr[i]) == ch)
+    if (static_cast<int>(static_cast<unsigned char>(arr[i])) == ch)
       return static_cast<int>(i);
   return -1;
 }
@@ -50,11 +55,12 @@ TEST(LlvmLibcToUpper, SimpleTest) {
 }
 
 TEST(LlvmLibcToUpper, DefaultLocale) {
-  for (int ch = -255; ch < 255; ++ch) {
+  for (int ch = -255; ch <= 256; ++ch) {
     int char_index = span_index(ch, LOWER_ARR);
     if (char_index != -1)
-      EXPECT_EQ(LIBC_NAMESPACE::toupper(ch),
-                static_cast<int>(UPPER_ARR[char_index]));
+      EXPECT_EQ(
+          LIBC_NAMESPACE::toupper(ch),
+          static_cast<int>(static_cast<unsigned char>(UPPER_ARR[char_index])));
     else
       EXPECT_EQ(LIBC_NAMESPACE::toupper(ch), ch);
   }
