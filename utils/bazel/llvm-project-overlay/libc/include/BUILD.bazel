@@ -454,6 +454,24 @@ libc_support_library(
 )
 
 libc_support_library(
+    name = "llvm_libc_types___futex_word",
+    hdrs = ["llvm-libc-types/__futex_word.h"],
+    deps = [":llvm_libc_common_h"],
+)
+
+libc_support_library(
+    name = "llvm_libc_types_once_flag",
+    hdrs = ["llvm-libc-types/once_flag.h"],
+    deps = [":llvm_libc_types___futex_word"],
+)
+
+libc_support_library(
+    name = "llvm_libc_types_pthread_once_t",
+    hdrs = ["llvm-libc-types/pthread_once_t.h"],
+    deps = [":llvm_libc_types___futex_word"],
+)
+
+libc_support_library(
     name = "llvm_libc_macros_fcntl_macros",
     hdrs = ["llvm-libc-macros/linux/fcntl-macros.h"],
     deps = [

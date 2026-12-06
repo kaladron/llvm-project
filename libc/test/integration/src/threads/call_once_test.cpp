@@ -19,6 +19,7 @@
 #include "src/threads/mtx_lock.h"
 #include "src/threads/mtx_unlock.h"
 #include "src/threads/thrd_create.h"
+#include "src/threads/thrd_exit.h"
 #include "src/threads/thrd_join.h"
 
 #include "test/IntegrationTest/test.h"
@@ -141,8 +142,69 @@ void test_synchronization() {
   LIBC_NAMESPACE::mtx_destroy(&once_func_blocker);
 }
 
+// Verify C11 call_once wires CleanupCallOnceGuard so thrd_exit inside the
+// callback resets the flag and wakes a waiter that moved the flag to WAITING.
+// Detailed protocol recovery tests live in
+// libc/test/integration/src/__support/threads/.
+static struct {
+  once_flag flag = ONCE_FLAG_INIT;
+  LIBC_NAMESPACE::cpp::Atomic<unsigned int> attempts{0U};
+  LIBC_NAMESPACE::cpp::Atomic<unsigned int> done{0U};
+  LIBC_NAMESPACE::testing::Event in_init;
+  LIBC_NAMESPACE::testing::Event allow_exit;
+} exit_state;
+
+static void exiting_once_func() {
+  if (exit_state.attempts.fetch_add(
+          1U, LIBC_NAMESPACE::cpp::MemoryOrder::ACQ_REL) == 0U) {
+    exit_state.in_init.signal();
+    exit_state.allow_exit.wait();
+    LIBC_NAMESPACE::thrd_exit(77);
+  }
+  exit_state.done.fetch_add(1U, LIBC_NAMESPACE::cpp::MemoryOrder::ACQ_REL);
+}
+
+static int exiting_caller(void *) {
+  LIBC_NAMESPACE::call_once(&exit_state.flag, exiting_once_func);
+  return 88;
+}
+
+static void test_thrd_exit_in_init_wakes_waiter() {
+  thrd_t t1, t2;
+  ASSERT_EQ(LIBC_NAMESPACE::thrd_create(&t1, exiting_caller, nullptr),
+            static_cast<int>(thrd_success));
+  exit_state.in_init.wait();
+
+  ASSERT_EQ(LIBC_NAMESPACE::thrd_create(&t2, exiting_caller, nullptr),
+            static_cast<int>(thrd_success));
+  LIBC_NAMESPACE::testing::wait_until_eq(
+      *as_callonce_flag(&exit_state.flag),
+      LIBC_NAMESPACE::callonce_impl::WAITING);
+
+  exit_state.allow_exit.signal();
+
+  int r1 = 0;
+  int r2 = 0;
+  ASSERT_EQ(LIBC_NAMESPACE::thrd_join(t1, &r1), static_cast<int>(thrd_success));
+  ASSERT_EQ(r1, 77);
+  ASSERT_EQ(LIBC_NAMESPACE::thrd_join(t2, &r2), static_cast<int>(thrd_success));
+  ASSERT_EQ(r2, 88);
+  ASSERT_EQ(exit_state.attempts.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE),
+            2U);
+  ASSERT_EQ(exit_state.done.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE),
+            1U);
+
+  // Fast path must not re-run the callback once FINISH is published.
+  LIBC_NAMESPACE::call_once(&exit_state.flag, exiting_once_func);
+  ASSERT_EQ(exit_state.attempts.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE),
+            2U);
+  ASSERT_EQ(exit_state.done.load(LIBC_NAMESPACE::cpp::MemoryOrder::ACQUIRE),
+            1U);
+}
+
 TEST_MAIN() {
   call_from_5_threads();
   test_synchronization();
+  test_thrd_exit_in_init_wakes_waiter();
   return 0;
 }

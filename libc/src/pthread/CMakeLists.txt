@@ -1074,8 +1074,10 @@ add_entrypoint_object(
   HDRS
     pthread_once.h
   DEPENDS
-    libc.include.pthread
+    libc.hdr.types.pthread_once_t
+    libc.src.__support.macros.null_check
     libc.src.__support.threads.callonce
+    libc.src.__support.threads.callonce_cleanup
 )
 
 add_entrypoint_object(

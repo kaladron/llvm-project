@@ -486,6 +486,28 @@ libc_support_library(
 )
 
 libc_support_library(
+    name = "once_flag",
+    hdrs = ["once_flag.h"],
+    full_build_only = True,
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = ["//libc/include:llvm_libc_types_once_flag"],
+)
+
+libc_support_library(
+    name = "pthread_once_t",
+    hdrs = ["pthread_once_t.h"],
+    full_build_only = True,
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = ["//libc/include:llvm_libc_types_pthread_once_t"],
+)
+
+libc_support_library(
     name = "wchar_t",
     hdrs = ["wchar_t.h"],
     deps = select({

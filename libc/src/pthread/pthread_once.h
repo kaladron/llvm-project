@@ -1,20 +1,25 @@
-//===-- Implementation header for pthread_once function ---------*- C++ -*-===//
+//===----------------------------------------------------------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+///
+/// \file
+/// Implementation header for pthread_once.
+///
+//===----------------------------------------------------------------------===//
 
 #ifndef LLVM_LIBC_SRC_PTHREAD_PTHREAD_ONCE_H
 #define LLVM_LIBC_SRC_PTHREAD_PTHREAD_ONCE_H
 
+#include "hdr/types/pthread_once_t.h"
 #include "src/__support/macros/config.h"
-#include <pthread.h>
 
 namespace LIBC_NAMESPACE_DECL {
 
-int pthread_once(pthread_once_t *flag, __pthread_once_func_t func);
+int pthread_once(pthread_once_t *flag, void (*func)(void));
 
 } // namespace LIBC_NAMESPACE_DECL
 

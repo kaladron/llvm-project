@@ -415,6 +415,22 @@ add_proxy_header_library(
 )
 
 add_proxy_header_library(
+  pthread_once_t
+  HDRS
+    pthread_once_t.h
+  FULL_BUILD_DEPENDS
+    libc.include.llvm-libc-types.pthread_once_t
+)
+
+add_proxy_header_library(
+  once_flag
+  HDRS
+    once_flag.h
+  FULL_BUILD_DEPENDS
+    libc.include.llvm-libc-types.once_flag
+)
+
+add_proxy_header_library(
   sem_t
   HDRS
     sem_t.h

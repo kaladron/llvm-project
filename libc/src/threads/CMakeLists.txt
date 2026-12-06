@@ -9,8 +9,10 @@ add_entrypoint_object(
   HDRS
     call_once.h
   DEPENDS
-    libc.include.threads
+    libc.hdr.types.once_flag
+    libc.src.__support.macros.null_check
     libc.src.__support.threads.callonce
+    libc.src.__support.threads.callonce_cleanup
 )
 
 add_entrypoint_object(
