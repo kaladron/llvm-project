@@ -131,6 +131,32 @@ add_object_library(
 )
 
 add_object_library(
+  regex_utf8
+  SRCS
+    regex_utf8.cpp
+  HDRS
+    regex_utf8.h
+  DEPENDS
+    .regex_expr_pool
+    .regex_submatch
+    libc.hdr.regex_macros
+    libc.hdr.stdint_proxy
+    libc.hdr.types.char32_t
+    libc.hdr.types.char8_t
+    libc.hdr.types.size_t
+    libc.src.__support.CPP.algorithm
+    libc.src.__support.CPP.array
+    libc.src.__support.CPP.string_view
+    libc.src.__support.error_or
+    libc.src.__support.libc_assert
+    libc.src.__support.macros.config
+    libc.src.__support.wchar.character_converter
+    libc.src.__support.wchar.mbstate
+  CXX_STANDARD
+    20
+)
+
+add_object_library(
   regex_parser
   SRCS
     regex_parser.cpp
@@ -140,17 +166,21 @@ add_object_library(
   DEPENDS
     .regex_expr_pool
     .regex_submatch
+    .regex_utf8
     libc.hdr.limits_macros
     libc.hdr.regex_macros
     libc.hdr.stdint_proxy
+    libc.hdr.types.char32_t
     libc.hdr.types.size_t
     libc.src.__support.checked_ptr
+    libc.src.__support.CPP.algorithm
     libc.src.__support.CPP.array
     libc.src.__support.CPP.bitset
     libc.src.__support.CPP.new
     libc.src.__support.CPP.optional
     libc.src.__support.CPP.string_view
     libc.src.__support.CPP.unique_ptr
+    libc.src.__support.CPP.utility
     libc.src.__support.ctype_utils
     libc.src.__support.error_or
     libc.src.__support.libc_assert

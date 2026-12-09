@@ -15,10 +15,13 @@
 
 #include "hdr/limits_macros.h"
 #include "hdr/regex_macros.h"
+#include "hdr/types/char32_t.h"
+#include "src/__support/CPP/algorithm.h"
 #include "src/__support/CPP/array.h"
 #include "src/__support/CPP/optional.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/CPP/unique_ptr.h"
+#include "src/__support/CPP/utility.h"
 #include "src/__support/checked_ptr.h"
 #include "src/__support/ctype_utils.h"
 #include "src/__support/error_or.h"
@@ -29,6 +32,7 @@
 #include "src/__support/regex/regex_charclass.h"
 #include "src/__support/regex/regex_expr_pool.h"
 #include "src/__support/regex/regex_submatch.h"
+#include "src/__support/regex/regex_utf8.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
@@ -67,19 +71,131 @@ constexpr ErrorOr<uint8_t> parse_coll_elem(cpp::string_view &rem) {
   return Error(REG_ECOLLATE);
 }
 
-// Parses a single bracket range endpoint (collating symbol or single byte).
-constexpr ErrorOr<uint8_t> parse_bracket_elem(cpp::string_view &rem) {
-  LIBC_ASSERT(!rem.empty());
-  if (rem.starts_with("[."))
-    return parse_coll_elem(rem);
-  uint8_t c = static_cast<uint8_t>(rem.front());
-  rem.remove_prefix(1);
-  return c;
+struct ParsedNode {
+  ExprId expr = INVALID_EXPR_ID;
+  SubmatchId sub = INVALID_SUBMATCH_ID;
+};
+
+ErrorOr<ParsedNode> wrap_leaf(ErrorOr<ExprId> expr_res, const ExprPool &pool,
+                              SubmatchTree *submatch) {
+  if (!expr_res.has_value())
+    return Error(expr_res.error());
+  if (submatch == nullptr)
+    return ParsedNode{*expr_res, INVALID_SUBMATCH_ID};
+  ErrorOr<SubmatchId> sid = submatch->make_leaf_from_expr(*expr_res, pool);
+  if (!sid.has_value())
+    return Error(sid.error());
+  return ParsedNode{*expr_res, *sid};
 }
 
-// Parses a POSIX bracket expression [...], returning a ByteSet node.
-ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
-                                   ExprPool &pool) {
+struct BracketElem {
+  char32_t cp = 0;
+  bool is_multibyte = false;
+};
+
+struct Utf8Range {
+  char32_t lo = 0;
+  char32_t hi = 0;
+};
+
+struct Utf8RangeSet {
+  static constexpr size_t MAX_RANGES = 256;
+  cpp::unique_ptr<Utf8Range[]> data;
+  size_t len = 0;
+  size_t cap = 0;
+
+  bool push(char32_t lo, char32_t hi) {
+    if (len >= MAX_RANGES)
+      return false;
+    if (len == cap) {
+      size_t new_cap = cap == 0 ? 8 : cap * 2;
+      if (new_cap > MAX_RANGES)
+        new_cap = MAX_RANGES;
+      auto next = make_unique_for_overwrite<Utf8Range[]>(new_cap);
+      if (!next)
+        return false;
+      for (size_t i = 0; i < len; ++i)
+        next[i] = data[i];
+      data = next.take_unique();
+      cap = new_cap;
+    }
+    data[len] = {lo, hi};
+    ++len;
+    return true;
+  }
+
+  void sort_and_merge() {
+    if (len < 2)
+      return;
+    for (size_t i = 1; i < len; ++i) {
+      Utf8Range key = data[i];
+      size_t j = i;
+      while (j > 0 && data[j - 1].lo > key.lo) {
+        data[j] = data[j - 1];
+        --j;
+      }
+      data[j] = key;
+    }
+    size_t write = 0;
+    for (size_t i = 1; i < len; ++i) {
+      if (data[i].lo <= data[write].hi + 1) {
+        if (data[i].hi > data[write].hi)
+          data[write].hi = data[i].hi;
+      } else {
+        ++write;
+        data[write] = data[i];
+      }
+    }
+    len = write + 1;
+  }
+};
+
+// Parses a single bracket range endpoint (collating symbol, valid multi-byte
+// UTF-8 code point, or fallback single raw byte).
+ErrorOr<BracketElem> parse_bracket_elem_cp(cpp::string_view &rem) {
+  LIBC_ASSERT(!rem.empty());
+  if (rem.starts_with("[.")) {
+    ErrorOr<uint8_t> c = parse_coll_elem(rem);
+    if (!c.has_value())
+      return Error(c.error());
+    return BracketElem{static_cast<char32_t>(*c), false};
+  }
+  const uint8_t first = static_cast<uint8_t>(rem.front());
+  if (first >= 0x80) {
+    char32_t cp = 0;
+    size_t len = 0;
+    if (decode_utf8_prefix(rem, cp, len) && len >= 2) {
+      rem.remove_prefix(len);
+      return BracketElem{cp, true};
+    }
+  }
+  rem.remove_prefix(1);
+  return BracketElem{static_cast<char32_t>(first), false};
+}
+
+ErrorOr<ParsedNode> merge_bracket_alt(ParsedNode acc, ParsedNode branch,
+                                      ExprPool &pool, SubmatchTree *submatch) {
+  if (acc.expr == INVALID_EXPR_ID || acc.expr == EMPTY_SET_ID)
+    return branch;
+  if (branch.expr == EMPTY_SET_ID)
+    return acc;
+  ErrorOr<ExprId> eid = pool.make_alt(acc.expr, branch.expr);
+  if (!eid.has_value())
+    return Error(eid.error());
+  SubmatchId sid = INVALID_SUBMATCH_ID;
+  if (submatch != nullptr) {
+    ErrorOr<SubmatchId> sr = submatch->make_alt(acc.sub, branch.sub);
+    if (!sr.has_value())
+      return Error(sr.error());
+    sid = *sr;
+  }
+  return ParsedNode{*eid, sid};
+}
+
+// Parses a POSIX bracket expression [...], lowering multi-byte UTF-8 items and
+// ranges into byte-level tries while keeping pure 8-bit brackets zero-overhead.
+ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
+                                       ExprPool &pool, SubmatchTree *submatch) {
   bool negate = false;
   if (rem.starts_with('^')) {
     negate = true;
@@ -87,6 +203,7 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
   }
 
   ByteSet bs;
+  Utf8RangeSet utf8_ranges;
   bool first = true;
   while (!rem.empty()) {
     if (rem.starts_with(']') && !first) {
@@ -101,12 +218,86 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
           }
         }
       }
+
+      if (utf8_ranges.len == 0) {
+        if (negate) {
+          bs.flip();
+          if (cflags & REG_NEWLINE)
+            bs.reset('\n');
+        }
+        return wrap_leaf(pool.make_byte_set(bs), pool, submatch);
+      }
+
+      ParsedNode acc{EMPTY_SET_ID, INVALID_SUBMATCH_ID};
       if (negate) {
-        bs.flip();
+        for (size_t b = 0; b < 0x80; ++b) {
+          if (bs.test(b))
+            bs.reset(b);
+          else
+            bs.set(b);
+        }
+        for (size_t b = 0x80; b < BYTE_SET_BITS; ++b)
+          bs.reset(b);
         if (cflags & REG_NEWLINE)
           bs.reset('\n');
       }
-      return pool.make_byte_set(bs);
+      if (!(bs == ByteSet{})) {
+        ErrorOr<ParsedNode> ascii =
+            wrap_leaf(pool.make_byte_set(bs), pool, submatch);
+        if (!ascii.has_value())
+          return ascii;
+        acc = *ascii;
+      }
+
+      utf8_ranges.sort_and_merge();
+      if (!negate) {
+        for (size_t i = 0; i < utf8_ranges.len; ++i) {
+          SubmatchId sub_id = INVALID_SUBMATCH_ID;
+          ErrorOr<ExprId> range_expr =
+              compile_utf8_range(utf8_ranges.data[i].lo, utf8_ranges.data[i].hi,
+                                 pool, submatch, submatch ? &sub_id : nullptr);
+          if (!range_expr.has_value())
+            return Error(range_expr.error());
+          ErrorOr<ParsedNode> next = merge_bracket_alt(
+              acc, ParsedNode{*range_expr, sub_id}, pool, submatch);
+          if (!next.has_value())
+            return next;
+          acc = *next;
+        }
+      } else {
+        char32_t cursor = 0x80;
+        for (size_t i = 0; i < utf8_ranges.len; ++i) {
+          if (utf8_ranges.data[i].lo > cursor) {
+            SubmatchId sub_id = INVALID_SUBMATCH_ID;
+            ErrorOr<ExprId> range_expr =
+                compile_utf8_range(cursor, utf8_ranges.data[i].lo - 1, pool,
+                                   submatch, submatch ? &sub_id : nullptr);
+            if (!range_expr.has_value())
+              return Error(range_expr.error());
+            ErrorOr<ParsedNode> next = merge_bracket_alt(
+                acc, ParsedNode{*range_expr, sub_id}, pool, submatch);
+            if (!next.has_value())
+              return next;
+            acc = *next;
+          }
+          cursor = utf8_ranges.data[i].hi + 1;
+        }
+        if (cursor <= 0x10FFFF) {
+          SubmatchId sub_id = INVALID_SUBMATCH_ID;
+          ErrorOr<ExprId> range_expr = compile_utf8_range(
+              cursor, 0x10FFFF, pool, submatch, submatch ? &sub_id : nullptr);
+          if (!range_expr.has_value())
+            return Error(range_expr.error());
+          ErrorOr<ParsedNode> next = merge_bracket_alt(
+              acc, ParsedNode{*range_expr, sub_id}, pool, submatch);
+          if (!next.has_value())
+            return next;
+          acc = *next;
+        }
+      }
+      if (acc.expr == EMPTY_SET_ID)
+        return wrap_leaf(pool.empty_set(), pool, submatch);
+      return acc;
     }
     first = false;
 
@@ -141,7 +332,7 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
       continue;
     }
 
-    ErrorOr<uint8_t> c1 = parse_bracket_elem(rem);
+    ErrorOr<BracketElem> c1 = parse_bracket_elem_cp(rem);
     if (!c1.has_value())
       return Error(c1.error());
 
@@ -151,16 +342,35 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
         return Error(REG_ERANGE);
       if (rem.starts_with("[:") || rem.starts_with("[="))
         return Error(REG_ERANGE);
-      ErrorOr<uint8_t> c2 = parse_bracket_elem(rem);
+      ErrorOr<BracketElem> c2 = parse_bracket_elem_cp(rem);
       if (!c2.has_value())
         return Error(c2.error());
-      if (*c1 > *c2)
-        return Error(REG_ERANGE);
-      bs.set_range(*c1, *c2);
+      if (c1->is_multibyte || c2->is_multibyte) {
+        // Mixing a raw invalid high byte (>= 0x80) with a valid multi-byte
+        // UTF-8 endpoint is an invalid range.
+        if ((!c1->is_multibyte && c1->cp >= 0x80) ||
+            (!c2->is_multibyte && c2->cp >= 0x80))
+          return Error(REG_ERANGE);
+        if (c1->cp > c2->cp)
+          return Error(REG_ERANGE);
+        if (c1->cp < 0x80)
+          bs.set_range(static_cast<uint8_t>(c1->cp), 0x7F);
+        const char32_t mb_lo = c1->cp < 0x80 ? char32_t(0x80) : c1->cp;
+        if (!utf8_ranges.push(mb_lo, c2->cp))
+          return Error(REG_ESPACE);
+      } else {
+        if (c1->cp > c2->cp)
+          return Error(REG_ERANGE);
+        bs.set_range(static_cast<uint8_t>(c1->cp),
+                     static_cast<uint8_t>(c2->cp));
+      }
       if (rem.starts_with('-') && !rem.starts_with("-]"))
         return Error(REG_ERANGE);
+    } else if (c1->is_multibyte) {
+      if (!utf8_ranges.push(c1->cp, c1->cp))
+        return Error(REG_ESPACE);
     } else {
-      bs.set(*c1);
+      bs.set(static_cast<uint8_t>(c1->cp));
     }
   }
 
@@ -181,23 +391,6 @@ constexpr cpp::optional<uint16_t> consume_bound(cpp::string_view &spec) {
     spec.remove_prefix(1);
   } while (!spec.empty() && internal::isdigit(spec.front()));
   return static_cast<uint16_t>(val);
-}
-
-struct ParsedNode {
-  ExprId expr = INVALID_EXPR_ID;
-  SubmatchId sub = INVALID_SUBMATCH_ID;
-};
-
-ErrorOr<ParsedNode> wrap_leaf(ErrorOr<ExprId> expr_res, const ExprPool &pool,
-                              SubmatchTree *submatch) {
-  if (!expr_res.has_value())
-    return Error(expr_res.error());
-  if (submatch == nullptr)
-    return ParsedNode{*expr_res, INVALID_SUBMATCH_ID};
-  ErrorOr<SubmatchId> sid = submatch->make_leaf_from_expr(*expr_res, pool);
-  if (!sid.has_value())
-    return Error(sid.error());
-  return ParsedNode{*expr_res, *sid};
 }
 
 // Parses a trailing '{m}', '{m,}', or '{m,n}' (ERE) or '\{m\}', '\{m,\}', or
@@ -663,7 +856,7 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
       can_repeat = false;
       return wrap_leaf(pool.make_anchor(ANCHOR_EOW), pool, submatch);
     }
-    return wrap_leaf(parse_bracket_expr(rem, cflags, pool), pool, submatch);
+    return parse_bracket_expr(rem, cflags, pool, submatch);
   case '^':
     if (is_ere || frame.at_branch_start) {
       can_repeat = false;
@@ -695,11 +888,28 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
       return Error(REG_BADRPT);
     return wrap_leaf(emit_char_lit(static_cast<uint8_t>('{'), cflags, pool),
                      pool, submatch);
-  default:
-    // Covers ordinary literals, depth-0 unmatched ')' in ERE, and unescaped
-    // '(', ')', '|' in BRE.
-    return wrap_leaf(emit_char_lit(static_cast<uint8_t>(c), cflags, pool), pool,
-                     submatch);
+  default: {
+    // Group valid multi-byte UTF-8 code points into one quantifiable atom;
+    // invalid raw bytes >= 0x80 fall back cleanly to single-byte matching.
+    const uint8_t b0 = static_cast<uint8_t>(c);
+    if (b0 >= 0x80) {
+      cpp::string_view full(rem.data() - 1, rem.size() + 1);
+      char32_t cp = 0;
+      size_t len = 0;
+      if (decode_utf8_prefix(full, cp, len) && len >= 2) {
+        rem.remove_prefix(len - 1);
+        SubmatchId sid = INVALID_SUBMATCH_ID;
+        ErrorOr<ExprId> eid = compile_utf8_codepoint(cp, pool, submatch,
+                                                     submatch ? &sid : nullptr);
+        if (!eid.has_value())
+          return Error(eid.error());
+        return ParsedNode{*eid, sid};
+      }
+    }
+    // Covers ordinary ASCII literals, raw high bytes, depth-0 unmatched ')' in
+    // ERE, and unescaped '(', ')', '|' in BRE.
+    return wrap_leaf(emit_char_lit(b0, cflags, pool), pool, submatch);
+  }
   }
 }
 
