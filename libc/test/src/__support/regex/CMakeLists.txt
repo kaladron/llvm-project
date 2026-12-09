@@ -1,4 +1,27 @@
 add_libc_test(
+  dfa_cache_test
+  ENV
+    LIBOMPTARGET_STACK_SIZE=8192
+  SUITE
+    libc-support-tests
+  SRCS
+    dfa_cache_test.cpp
+  DEPENDS
+    libc.hdr.regex_macros
+    libc.hdr.stdint_proxy
+    libc.hdr.types.size_t
+    libc.src.__support.CPP.string_view
+    libc.src.__support.error_or
+    libc.src.__support.regex.regex_dfa_cache
+    libc.src.__support.regex.regex_expr_pool
+    libc.src.__support.regex.regex_internal
+    libc.src.__support.regex.regex_matcher
+    libc.src.__support.regex.regex_parser
+  CXX_STANDARD
+    20
+)
+
+add_libc_test(
   expr_test
   # Iterative alternation keeps spine buffers on the stack, so even small
   # coalescing cases can exceed the default 3 KiB NVPTX device stack.

@@ -93,10 +93,31 @@ add_object_library(
 )
 
 add_header_library(
+  regex_dfa_cache
+  HDRS
+    regex_dfa_cache.h
+  DEPENDS
+    .regex_expr_pool
+    libc.hdr.regex_macros
+    libc.hdr.stdint_proxy
+    libc.hdr.types.size_t
+    libc.src.__support.checked_ptr
+    libc.src.__support.CPP.algorithm
+    libc.src.__support.CPP.array
+    libc.src.__support.CPP.new
+    libc.src.__support.CPP.unique_ptr
+    libc.src.__support.libc_assert
+    libc.src.__support.macros.config
+    libc.src.__support.macros.optimization
+    libc.src.__support.math_extras
+)
+
+add_header_library(
   regex_internal
   HDRS
     regex_internal.h
   DEPENDS
+    .regex_dfa_cache
     .regex_expr_pool
     .regex_submatch
     libc.src.__support.CPP.unique_ptr
@@ -111,6 +132,7 @@ add_object_library(
   HDRS
     regex_matcher.h
   DEPENDS
+    .regex_dfa_cache
     .regex_expr_pool
     .regex_internal
     libc.hdr.regex_macros

@@ -207,6 +207,7 @@ public:
 
   bool is_frozen() const { return frozen; }
   ExprId base_size() const { return base_node_count; }
+  size_t base_byte_set_size() const { return base_byte_set_count; }
   size_t max_nodes() const { return node_limit; }
 
   /// Returns true when runtime Gen-1 nodes reached RUNTIME_FLUSH_THRESHOLD or

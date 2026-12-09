@@ -20,6 +20,7 @@
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/regex/regex_ast.h"
+#include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
 #include "src/__support/regex/regex_internal.h"
 
@@ -51,17 +52,15 @@ enum class FastMatchStatus {
 };
 
 /// Evaluates whether pattern matches any substring of input using lazy
-/// Brzozowski derivatives with bounded generational Gen-1 flushing.
+/// Brzozowski derivatives with bounded generational Gen-1 flushing and optional
+/// premultiplied DFACache acceleration.
 FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
                            cpp::string_view input, int cflags = 0,
-                           int eflags = 0);
+                           int eflags = 0, DFACache *dfa_cache = nullptr);
 
 /// Evaluates a compiled RegexInternal against input under caller lock.
-LIBC_INLINE FastMatchStatus match_fast(RegexInternal &internal,
-                                       cpp::string_view input, int eflags = 0) {
-  return match_fast(internal.pool, internal.root, input, internal.cflags,
-                    eflags);
-}
+FastMatchStatus match_fast(RegexInternal &internal, cpp::string_view input,
+                           int eflags = 0);
 
 /// Lock-free bounded-memory Antimirov / Bit-Vector NFA fallback operating
 /// strictly on immutable Gen-0 AST nodes (safe without holding any lock).
@@ -83,25 +82,21 @@ MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
                   int cflags = 0, int eflags = 0);
 
 /// Evaluates a compiled RegexInternal against input.
-LIBC_INLINE MatchResult match(RegexInternal &internal, cpp::string_view input,
-                              int eflags = 0) {
-  return match(internal.pool, internal.root, input, internal.cflags, eflags);
-}
+MatchResult match(RegexInternal &internal, cpp::string_view input,
+                  int eflags = 0);
 
 /// Finds the POSIX leftmost-longest whole-match byte span [start, end) using
-/// lazy Brzozowski derivatives with bounded generational Gen-1 flushing.
+/// lazy Brzozowski derivatives with bounded generational Gen-1 flushing and
+/// optional premultiplied DFACache acceleration.
 FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
                                 const ExprId reversed_pattern,
                                 cpp::string_view input, MatchSpan &span,
-                                int cflags = 0, int eflags = 0);
+                                int cflags = 0, int eflags = 0,
+                                DFACache *dfa_cache = nullptr);
 
 /// Fast span search for a compiled RegexInternal under caller lock.
-LIBC_INLINE FastMatchStatus match_span_fast(RegexInternal &internal,
-                                            cpp::string_view input,
-                                            MatchSpan &span, int eflags = 0) {
-  return match_span_fast(internal.pool, internal.root, internal.reversed_root,
-                         input, span, internal.cflags, eflags);
-}
+FastMatchStatus match_span_fast(RegexInternal &internal, cpp::string_view input,
+                                MatchSpan &span, int eflags = 0);
 
 /// Lock-free bounded-memory Antimirov / Bit-Vector NFA span search operating
 /// strictly on immutable Gen-0 AST nodes (safe without holding any lock).
@@ -130,12 +125,8 @@ MatchResult match_span(ExprPool &pool, const ExprId pattern,
 
 /// Finds the POSIX leftmost-longest whole-match byte span for a compiled
 /// RegexInternal (must have been compiled without REG_NOSUB).
-LIBC_INLINE MatchResult match_span(RegexInternal &internal,
-                                   cpp::string_view input, MatchSpan &span,
-                                   int eflags = 0) {
-  return match_span(internal.pool, internal.root, internal.reversed_root, input,
-                    span, internal.cflags, eflags);
-}
+MatchResult match_span(RegexInternal &internal, cpp::string_view input,
+                       MatchSpan &span, int eflags = 0);
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

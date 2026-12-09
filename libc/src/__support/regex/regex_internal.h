@@ -17,6 +17,7 @@
 #include "src/__support/CPP/unique_ptr.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/regex/regex_ast.h"
+#include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
 #include "src/__support/regex/regex_submatch.h"
 #include "src/__support/threads/spin_lock.h"
@@ -35,13 +36,16 @@ struct RegexInternal {
   ExprId reversed_root = INVALID_EXPR_ID;
   /// Compilation flags passed to regcomp.
   int cflags = 0;
-  /// Spinlock serialising lazy derivative interning across concurrent regexec
-  /// calls sharing the same const regex_t*.
+  /// Lock serialising lazy derivative interning and DFA cache population across
+  /// concurrent regexec calls sharing the same const regex_t*.
   SpinLock lock{};
   /// Immutable parse tree for span-restricted subgroup capture and
   /// backreference matching (null when REG_NOSUB is set with no live
   /// backreferences, or when re_nsub == 0).
   cpp::unique_ptr<SubmatchTree> submatch;
+  /// Lazily allocated byte-class compressed DFA transition cache (allocated on
+  /// first regexec so regcomp heap footprint stays compact).
+  cpp::unique_ptr<DFACache> dfa_cache;
 };
 
 } // namespace regex

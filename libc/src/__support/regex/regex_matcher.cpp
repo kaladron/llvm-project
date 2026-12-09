@@ -31,6 +31,7 @@
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/optimization.h"
 #include "src/__support/regex/regex_ast.h"
+#include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
 
 namespace LIBC_NAMESPACE_DECL {
@@ -377,14 +378,15 @@ ErrorOr<ExprId> try_reverse_leaf(ExprId cur, ExprPool &pool) {
 constexpr size_t MAX_GENERATION_FLUSHES = 2;
 
 // Arguments shared by the scan helpers below.  The helpers intern nodes in
-// pool, track generational flushes, and push frames on stack through these
-// references.
+// pool, track generational flushes, optionally consult/populate dfa_cache, and
+// push frames on stack through these references.
 struct MatchCtx {
   ExprPool &pool;
   cpp::string_view input;
   int cflags;
   int eflags;
   DerivStack &stack;
+  DFACache *dfa_cache = nullptr;
   size_t flushes = 0;
 };
 
@@ -401,19 +403,27 @@ LIBC_NOINLINE FastMatchStatus handle_pool_error(MatchCtx &mc,
   const bool hit_node_limit = mc.pool.size() >= mc.pool.max_nodes();
   if (!hit_node_limit || mc.pool.base_size() >= mc.pool.max_nodes()) {
     mc.pool.reset_to_base_generation();
+    if (mc.dfa_cache)
+      mc.dfa_cache->flush();
     return FastMatchStatus::OutOfMemory;
   }
   if (mc.flushes >= MAX_GENERATION_FLUSHES) {
     mc.pool.reset_to_base_generation();
+    if (mc.dfa_cache)
+      mc.dfa_cache->flush();
     return FastMatchStatus::FallbackNFA;
   }
   const size_t before = mc.pool.size();
   ExprId roots[1] = {live_root};
   mc.pool.flush_runtime_generation(roots);
+  if (mc.dfa_cache)
+    mc.dfa_cache->flush();
   live_root = roots[0];
   ++mc.flushes;
   if (mc.pool.size() >= before) {
     mc.pool.reset_to_base_generation();
+    if (mc.dfa_cache)
+      mc.dfa_cache->flush();
     return FastMatchStatus::FallbackNFA;
   }
   return FastMatchStatus::Match;
@@ -427,17 +437,102 @@ FastMatchStatus maybe_flush_after_step(MatchCtx &mc, ExprId &live_root) {
     return FastMatchStatus::Match;
   if (mc.flushes >= MAX_GENERATION_FLUSHES) {
     mc.pool.reset_to_base_generation();
+    if (mc.dfa_cache)
+      mc.dfa_cache->flush();
     return FastMatchStatus::FallbackNFA;
   }
   ExprId roots[1] = {live_root};
   mc.pool.flush_runtime_generation(roots);
+  if (mc.dfa_cache)
+    mc.dfa_cache->flush();
   live_root = roots[0];
   ++mc.flushes;
   if (mc.pool.size() >= mc.pool.max_nodes()) {
     mc.pool.reset_to_base_generation();
+    if (mc.dfa_cache)
+      mc.dfa_cache->flush();
     return FastMatchStatus::FallbackNFA;
   }
   return FastMatchStatus::Match;
+}
+
+// Inserts (expr, mode) into cache, flushing the cache once if full so callers
+// always receive a valid tagged offset unless table growth hits heap OOM.
+uint16_t cache_insert_state(DFACache &cache, const ExprPool &pool, ExprId expr,
+                            DFACache::Mode mode) {
+  const bool is_match = pool.is_nullable(expr, ANCHOR_NONE);
+  const bool is_dead = (mode == DFACache::Mode::Anchored) &&
+                       (expr == EMPTY_SET_ID || expr == EMPTY_STR_ID);
+  const bool is_univ =
+      (mode == DFACache::Mode::Anchored) && is_universal_star(expr, pool);
+  uint16_t tagged = cache.insert(expr, mode, is_match, is_dead, is_univ);
+  if (tagged == DFACache::UNCOMPUTED && cache.is_full()) {
+    cache.flush();
+    tagged = cache.insert(expr, mode, is_match, is_dead, is_univ);
+  }
+  return tagged;
+}
+
+// Interior byte slice [start, end) where all pattern anchors evaluate
+// identically to ANCHOR_NONE on both sides of every byte step.
+struct DfaSlice {
+  size_t start = 0;
+  size_t end = 0;
+};
+
+DfaSlice compute_fwd_dfa_slice(const MatchCtx &mc, size_t scan_start) {
+  if (!mc.dfa_cache || !mc.dfa_cache->is_initialized() ||
+      scan_start >= mc.input.size())
+    return {0, 0};
+  const uint8_t ua = mc.dfa_cache->anchor_mask();
+  if (ua == 0)
+    return {scan_start, mc.input.size()};
+  if ((ua & ~BASIC_ANCHORS_MASK) != 0 || (mc.cflags & REG_NEWLINE) != 0)
+    return {0, 0};
+  size_t lo = scan_start;
+  if ((ua & ANCHOR_BOL) != 0 && (mc.eflags & REG_NOTBOL) == 0 && lo == 0)
+    lo = 1;
+  size_t hi = mc.input.size();
+  if ((ua & ANCHOR_EOL) != 0 && (mc.eflags & REG_NOTEOL) == 0 && hi > 0)
+    --hi;
+  if (lo >= hi)
+    return {0, 0};
+  return {lo, hi};
+}
+
+DfaSlice compute_rev_dfa_slice(const MatchCtx &mc, size_t horizon) {
+  if (!mc.dfa_cache || !mc.dfa_cache->is_initialized() || horizon == 0)
+    return {0, 0};
+  const uint8_t ua = mc.dfa_cache->anchor_mask();
+  if (ua == 0)
+    return {0, horizon};
+  if ((ua & ~BASIC_ANCHORS_MASK) != 0 || (mc.cflags & REG_NEWLINE) != 0)
+    return {0, 0};
+  size_t lo = 0;
+  if ((ua & ANCHOR_BOL) != 0 && (mc.eflags & REG_NOTBOL) == 0)
+    lo = 1;
+  size_t hi = horizon;
+  if ((ua & ANCHOR_EOL) != 0 && (mc.eflags & REG_NOTEOL) == 0 &&
+      hi == mc.input.size() && hi > 0)
+    --hi;
+  if (lo >= hi)
+    return {0, 0};
+  return {lo, hi};
+}
+
+// Lazily allocates and initializes RegexInternal::dfa_cache on frozen pools
+// that have runtime headroom.
+DFACache *ensure_dfa_cache(RegexInternal &internal) {
+  if (!internal.pool.is_frozen() ||
+      internal.pool.base_size() >= internal.pool.max_nodes())
+    return nullptr;
+  if (!internal.dfa_cache) {
+    auto c = make_unique<DFACache>();
+    if (!c || !c->init(internal.pool, internal.cflags))
+      return nullptr;
+    internal.dfa_cache = c.take_unique();
+  }
+  return internal.dfa_cache.get();
 }
 
 // Evaluates derivative_impl(state, c, ...) with bounded generational flush and
@@ -484,9 +579,10 @@ struct FirstMatchEnd {
 
 // Unanchored forward scan that stops at the first offset where any match ends.
 // On Match, end_pos is that offset, end_ctx is the anchor context there, and
-// active_state holds the partial matches that started before end_pos (a match
-// starting at end_pos itself is not included).
-FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern) {
+// when need_active_state is true, active_state holds the partial matches that
+// started before end_pos (a match starting at end_pos itself is not included).
+LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
+                                                 bool need_active_state) {
   FirstMatchEnd out;
   if (!mc.pool.is_valid_input(pattern) || pattern == EMPTY_SET_ID)
     return out;
@@ -497,12 +593,102 @@ FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern) {
     return out;
   }
 
+  DfaSlice dfa_slice = mc.pool.is_nullable(pattern, ANCHOR_NONE)
+                           ? DfaSlice{0, 0}
+                           : compute_fwd_dfa_slice(mc, 0);
+
   // Unanchored substring search: at each byte, step active partial matches via
-  // derivative_with_flush() and union with pattern so a new match can begin at
-  // the next boundary position (equivalent to matching .* . pattern without
-  // constructing a prefix wildcard node).
+  // DFACache (on anchor-free interior slices) or derivative_with_flush() and
+  // union with pattern so a new match can begin at the next boundary position.
   ExprId state = pattern;
-  for (size_t pos = 0; pos < mc.input.size(); ++pos) {
+  for (size_t pos = 0; pos < mc.input.size();) {
+    if (pos >= dfa_slice.start && pos < dfa_slice.end) {
+      uint16_t cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                                               DFACache::Mode::UnanchoredFwd);
+      if (cur_tagged != DFACache::UNCOMPUTED) {
+        uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        bool state_in_cache = true;
+        while (pos < dfa_slice.end) {
+          const uint8_t c = static_cast<uint8_t>(mc.input[pos]);
+          const uint16_t cell = mc.dfa_cache->step(cur_off, c);
+          if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                          (cell & ~DFACache::OFFSET_MASK) == 0)) {
+            cur_off = cell;
+            ++pos;
+            continue;
+          }
+          if ((cell & DFACache::MATCH_BIT) != 0) {
+            out.status = FastMatchStatus::Match;
+            out.end_pos = pos + 1;
+            out.end_ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
+            if (need_active_state) {
+              state = mc.dfa_cache->expr_at(cur_off);
+              FastMatchStatus st = derivative_with_flush(
+                  mc, state, c, ANCHOR_NONE, out.active_state);
+              if (st != FastMatchStatus::Match) {
+                out.status = st;
+                return out;
+              }
+            }
+            return out;
+          }
+          state = mc.dfa_cache->expr_at(cur_off);
+          const uint32_t gen_before = mc.dfa_cache->generation();
+          ExprId d = EMPTY_SET_ID;
+          FastMatchStatus st =
+              derivative_with_flush(mc, state, c, ANCHOR_NONE, d);
+          if (st != FastMatchStatus::Match) {
+            out.status = st;
+            return out;
+          }
+          const bool matched = mc.pool.is_nullable(d, ANCHOR_NONE);
+          ExprId next = EMPTY_SET_ID;
+          st = make_alt_with_flush(mc, pattern, d, next);
+          if (st != FastMatchStatus::Match) {
+            out.status = st;
+            return out;
+          }
+          if (mc.dfa_cache->generation() == gen_before) {
+            const uint16_t next_tagged = cache_insert_state(
+                *mc.dfa_cache, mc.pool, next, DFACache::Mode::UnanchoredFwd);
+            if (next_tagged != DFACache::UNCOMPUTED &&
+                mc.dfa_cache->generation() == gen_before)
+              mc.dfa_cache->set_transition(cur_off, c, next_tagged);
+          }
+          if (matched) {
+            out.status = FastMatchStatus::Match;
+            out.end_pos = pos + 1;
+            out.active_state = d;
+            out.end_ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
+            return out;
+          }
+          state = next;
+          st = maybe_flush_after_step(mc, state);
+          if (st != FastMatchStatus::Match) {
+            out.status = st;
+            return out;
+          }
+          ++pos;
+          cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                                          DFACache::Mode::UnanchoredFwd);
+          if (cur_tagged == DFACache::UNCOMPUTED) {
+            state_in_cache = false;
+            break;
+          }
+          cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        }
+        if (state_in_cache)
+          state = mc.dfa_cache->expr_at(cur_off);
+        ctx = ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+        if (pos >= mc.input.size())
+          break;
+        if (pos < dfa_slice.end)
+          dfa_slice = {0, 0};
+      } else {
+        dfa_slice = {0, 0};
+      }
+    }
+
     ExprId d = EMPTY_SET_ID;
     FastMatchStatus st = derivative_with_flush(
         mc, state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
@@ -530,6 +716,7 @@ FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern) {
       out.status = st;
       return out;
     }
+    ++pos;
   }
   return out;
 }
@@ -541,9 +728,84 @@ LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
                                                  size_t first_end, uint8_t ctx,
                                                  size_t &out_horizon) {
   size_t horizon = first_end;
-  for (size_t pos = first_end; pos < mc.input.size(); ++pos) {
+  DfaSlice dfa_slice = compute_fwd_dfa_slice(mc, first_end);
+  for (size_t pos = first_end; pos < mc.input.size();) {
     if (state == EMPTY_SET_ID || state == EMPTY_STR_ID)
       break;
+    if (pos >= dfa_slice.start && pos < dfa_slice.end) {
+      uint16_t cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                                               DFACache::Mode::Anchored);
+      if (cur_tagged != DFACache::UNCOMPUTED) {
+        uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        bool state_in_cache = true;
+        bool terminated = false;
+        while (pos < dfa_slice.end) {
+          const uint8_t c = static_cast<uint8_t>(mc.input[pos]);
+          const uint16_t cell = mc.dfa_cache->step(cur_off, c);
+          if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                          (cell & ~DFACache::OFFSET_MASK) == 0)) {
+            cur_off = cell;
+            ++pos;
+            continue;
+          }
+          if (cell != DFACache::UNCOMPUTED) {
+            if ((cell & DFACache::MATCH_BIT) != 0)
+              horizon = pos + 1;
+            if ((cell & DFACache::DEAD_BIT) != 0) {
+              terminated = true;
+              break;
+            }
+            cur_off = cell & DFACache::OFFSET_MASK;
+            ++pos;
+            continue;
+          }
+          state = mc.dfa_cache->expr_at(cur_off);
+          const uint32_t gen_before = mc.dfa_cache->generation();
+          ExprId d = EMPTY_SET_ID;
+          FastMatchStatus st =
+              derivative_with_flush(mc, state, c, ANCHOR_NONE, d);
+          if (st != FastMatchStatus::Match)
+            return st;
+          if (mc.dfa_cache->generation() == gen_before) {
+            const uint16_t next_tagged = cache_insert_state(
+                *mc.dfa_cache, mc.pool, d, DFACache::Mode::Anchored);
+            if (next_tagged != DFACache::UNCOMPUTED &&
+                mc.dfa_cache->generation() == gen_before)
+              mc.dfa_cache->set_transition(cur_off, c, next_tagged);
+          }
+          state = d;
+          if (mc.pool.is_nullable(state, ANCHOR_NONE))
+            horizon = pos + 1;
+          st = maybe_flush_after_step(mc, state);
+          if (st != FastMatchStatus::Match)
+            return st;
+          ++pos;
+          if (state == EMPTY_SET_ID || state == EMPTY_STR_ID) {
+            terminated = true;
+            break;
+          }
+          cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                                          DFACache::Mode::Anchored);
+          if (cur_tagged == DFACache::UNCOMPUTED) {
+            state_in_cache = false;
+            break;
+          }
+          cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        }
+        if (terminated)
+          break;
+        if (state_in_cache)
+          state = mc.dfa_cache->expr_at(cur_off);
+        ctx = ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+        if (pos >= mc.input.size())
+          break;
+        if (pos < dfa_slice.end)
+          dfa_slice = {0, 0};
+      } else {
+        dfa_slice = {0, 0};
+      }
+    }
+
     ExprId d = EMPTY_SET_ID;
     FastMatchStatus st = derivative_with_flush(
         mc, state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
@@ -556,6 +818,7 @@ LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
     st = maybe_flush_after_step(mc, state);
     if (st != FastMatchStatus::Match)
       return st;
+    ++pos;
   }
   out_horizon = horizon;
   return FastMatchStatus::Match;
@@ -573,11 +836,101 @@ LIBC_NOINLINE FastMatchStatus find_leftmost_start(MatchCtx &mc,
   size_t start = first_end;
   ExprId rev_state = reversed_pattern;
   uint8_t rctx = rev_ctx_at(mc.input, horizon, mc.cflags, mc.eflags);
+  DfaSlice rev_slice = compute_rev_dfa_slice(mc, horizon);
 
   // TODO: Simplify with enumerate/reverse range adaptors once available in
   // src/__support/CPP/.
-  for (size_t pos = horizon; pos > 0; --pos) {
+  for (size_t pos = horizon; pos > 0;) {
     const size_t prev = pos - 1;
+    if (prev >= rev_slice.start && prev < rev_slice.end) {
+      const bool unanchored = prev >= first_end;
+      const size_t seg_lo =
+          unanchored ? cpp::max(rev_slice.start, first_end) : rev_slice.start;
+      const DFACache::Mode mode =
+          unanchored ? DFACache::Mode::UnanchoredRev : DFACache::Mode::Anchored;
+      uint16_t cur_tagged =
+          cache_insert_state(*mc.dfa_cache, mc.pool, rev_state, mode);
+      if (cur_tagged != DFACache::UNCOMPUTED) {
+        uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        bool state_in_cache = true;
+        bool terminated = false;
+        while (pos > seg_lo) {
+          const size_t p = pos - 1;
+          const uint8_t c = static_cast<uint8_t>(mc.input[p]);
+          const uint16_t cell = mc.dfa_cache->step(cur_off, c);
+          if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                          (cell & ~DFACache::OFFSET_MASK) == 0)) {
+            cur_off = cell;
+            --pos;
+            continue;
+          }
+          if (cell != DFACache::UNCOMPUTED) {
+            if (!unanchored) {
+              if ((cell & DFACache::MATCH_BIT) != 0)
+                start = p;
+              if ((cell & DFACache::DEAD_BIT) != 0) {
+                terminated = true;
+                break;
+              }
+            }
+            cur_off = cell & DFACache::OFFSET_MASK;
+            --pos;
+            continue;
+          }
+          rev_state = mc.dfa_cache->expr_at(cur_off);
+          const uint32_t gen_before = mc.dfa_cache->generation();
+          ExprId d = EMPTY_SET_ID;
+          FastMatchStatus st =
+              derivative_with_flush(mc, rev_state, c, ANCHOR_NONE, d);
+          if (st != FastMatchStatus::Match)
+            return st;
+          ExprId next = d;
+          if (unanchored) {
+            st = make_alt_with_flush(mc, reversed_pattern, d, next);
+            if (st != FastMatchStatus::Match)
+              return st;
+          } else if (mc.pool.is_nullable(d, ANCHOR_NONE)) {
+            start = p;
+          }
+          if (mc.dfa_cache->generation() == gen_before) {
+            const uint16_t next_tagged =
+                cache_insert_state(*mc.dfa_cache, mc.pool, next, mode);
+            if (next_tagged != DFACache::UNCOMPUTED &&
+                mc.dfa_cache->generation() == gen_before)
+              mc.dfa_cache->set_transition(cur_off, c, next_tagged);
+          }
+          rev_state = next;
+          st = maybe_flush_after_step(mc, rev_state);
+          if (st != FastMatchStatus::Match)
+            return st;
+          --pos;
+          if (!unanchored &&
+              (rev_state == EMPTY_SET_ID || rev_state == EMPTY_STR_ID)) {
+            terminated = true;
+            break;
+          }
+          cur_tagged =
+              cache_insert_state(*mc.dfa_cache, mc.pool, rev_state, mode);
+          if (cur_tagged == DFACache::UNCOMPUTED) {
+            state_in_cache = false;
+            break;
+          }
+          cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        }
+        if (terminated)
+          break;
+        if (state_in_cache)
+          rev_state = mc.dfa_cache->expr_at(cur_off);
+        rctx = rev_ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+        if (pos == 0)
+          break;
+        if (pos > seg_lo)
+          rev_slice = {0, 0};
+        continue;
+      }
+      rev_slice = {0, 0};
+    }
+
     ExprId d = EMPTY_SET_ID;
     FastMatchStatus st = derivative_with_flush(
         mc, rev_state, static_cast<uint8_t>(mc.input[prev]), rctx, d);
@@ -600,6 +953,7 @@ LIBC_NOINLINE FastMatchStatus find_leftmost_start(MatchCtx &mc,
     st = maybe_flush_after_step(mc, rev_state);
     if (st != FastMatchStatus::Match)
       return st;
+    --pos;
   }
   LIBC_ASSERT(start < first_end ||
               (horizon == first_end &&
@@ -618,14 +972,105 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
   ExprId fwd_state = pattern;
   uint8_t ctx = ctx_at(mc.input, start, mc.cflags, mc.eflags);
   size_t end = start;
+  DfaSlice dfa_slice = compute_fwd_dfa_slice(mc, start);
 
-  for (size_t pos = start; pos < mc.input.size(); ++pos) {
+  for (size_t pos = start; pos < mc.input.size();) {
     if (is_universal_star(fwd_state, mc.pool)) {
       end = mc.input.size();
       break;
     }
-    if (fwd_state == EMPTY_STR_ID)
+    if (fwd_state == EMPTY_STR_ID || fwd_state == EMPTY_SET_ID)
       break;
+    if (pos >= dfa_slice.start && pos < dfa_slice.end) {
+      uint16_t cur_tagged = cache_insert_state(
+          *mc.dfa_cache, mc.pool, fwd_state, DFACache::Mode::Anchored);
+      if (cur_tagged != DFACache::UNCOMPUTED) {
+        uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        bool state_in_cache = true;
+        bool terminated = false;
+        while (pos < dfa_slice.end) {
+          const uint8_t c = static_cast<uint8_t>(mc.input[pos]);
+          const uint16_t cell = mc.dfa_cache->step(cur_off, c);
+          if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                          (cell & ~DFACache::OFFSET_MASK) == 0)) {
+            cur_off = cell;
+            ++pos;
+            continue;
+          }
+          if (cell != DFACache::UNCOMPUTED) {
+            const uint16_t next_off = cell & DFACache::OFFSET_MASK;
+            if ((cell & DFACache::MATCH_BIT) != 0) {
+              end = pos + 1;
+              if (LIBC_UNLIKELY(mc.dfa_cache->is_universal_star_at(next_off))) {
+                end = mc.input.size();
+                terminated = true;
+                break;
+              }
+            }
+            if ((cell & DFACache::DEAD_BIT) != 0) {
+              terminated = true;
+              break;
+            }
+            cur_off = next_off;
+            ++pos;
+            continue;
+          }
+          fwd_state = mc.dfa_cache->expr_at(cur_off);
+          const uint32_t gen_before = mc.dfa_cache->generation();
+          ExprId d = EMPTY_SET_ID;
+          FastMatchStatus st =
+              derivative_with_flush(mc, fwd_state, c, ANCHOR_NONE, d);
+          if (st != FastMatchStatus::Match)
+            return st;
+          if (mc.dfa_cache->generation() == gen_before) {
+            const uint16_t next_tagged = cache_insert_state(
+                *mc.dfa_cache, mc.pool, d, DFACache::Mode::Anchored);
+            if (next_tagged != DFACache::UNCOMPUTED &&
+                mc.dfa_cache->generation() == gen_before)
+              mc.dfa_cache->set_transition(cur_off, c, next_tagged);
+          }
+          fwd_state = d;
+          if (fwd_state == EMPTY_SET_ID) {
+            terminated = true;
+            break;
+          }
+          if (mc.pool.is_nullable(fwd_state, ANCHOR_NONE))
+            end = pos + 1;
+          if (is_universal_star(fwd_state, mc.pool)) {
+            end = mc.input.size();
+            terminated = true;
+            break;
+          }
+          if (fwd_state == EMPTY_STR_ID) {
+            terminated = true;
+            break;
+          }
+          st = maybe_flush_after_step(mc, fwd_state);
+          if (st != FastMatchStatus::Match)
+            return st;
+          ++pos;
+          cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, fwd_state,
+                                          DFACache::Mode::Anchored);
+          if (cur_tagged == DFACache::UNCOMPUTED) {
+            state_in_cache = false;
+            break;
+          }
+          cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        }
+        if (terminated)
+          break;
+        if (state_in_cache)
+          fwd_state = mc.dfa_cache->expr_at(cur_off);
+        ctx = ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+        if (pos >= mc.input.size())
+          break;
+        if (pos < dfa_slice.end)
+          dfa_slice = {0, 0};
+      } else {
+        dfa_slice = {0, 0};
+      }
+    }
+
     ExprId d = EMPTY_SET_ID;
     FastMatchStatus st = derivative_with_flush(
         mc, fwd_state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
@@ -640,6 +1085,7 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
     st = maybe_flush_after_step(mc, fwd_state);
     if (st != FastMatchStatus::Match)
       return st;
+    ++pos;
   }
   LIBC_ASSERT(end > start ||
               mc.pool.is_nullable(
@@ -1558,10 +2004,17 @@ ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
 }
 
 FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
-                           cpp::string_view input, int cflags, int eflags) {
+                           cpp::string_view input, int cflags, int eflags,
+                           DFACache *dfa_cache) {
   DerivStack stack;
-  MatchCtx mc{pool, input, cflags, eflags, stack, 0};
-  return find_first_match_end(mc, pattern).status;
+  MatchCtx mc{pool, input, cflags, eflags, stack, dfa_cache, 0};
+  return find_first_match_end(mc, pattern, /*need_active_state=*/false).status;
+}
+
+FastMatchStatus match_fast(RegexInternal &internal, cpp::string_view input,
+                           int eflags) {
+  return match_fast(internal.pool, internal.root, input, internal.cflags,
+                    eflags, ensure_dfa_cache(internal));
 }
 
 MatchResult match_antimirov(const ExprPool &pool, const ExprId pattern,
@@ -1588,15 +2041,23 @@ MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
   return fast_status_to_result(st);
 }
 
+MatchResult match(RegexInternal &internal, cpp::string_view input, int eflags) {
+  FastMatchStatus st = match_fast(internal, input, eflags);
+  if (st == FastMatchStatus::FallbackNFA)
+    return match_antimirov(internal, input, eflags);
+  return fast_status_to_result(st);
+}
+
 FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
                                 const ExprId reversed_pattern,
                                 cpp::string_view input, MatchSpan &span,
-                                int cflags, int eflags) {
+                                int cflags, int eflags, DFACache *dfa_cache) {
   LIBC_ASSERT(pool.is_valid_input(reversed_pattern));
 
   DerivStack stack;
-  MatchCtx mc{pool, input, cflags, eflags, stack, 0};
-  const FirstMatchEnd first = find_first_match_end(mc, pattern);
+  MatchCtx mc{pool, input, cflags, eflags, stack, dfa_cache, 0};
+  const FirstMatchEnd first =
+      find_first_match_end(mc, pattern, /*need_active_state=*/true);
   if (first.status != FastMatchStatus::Match)
     return first.status;
 
@@ -1620,6 +2081,13 @@ FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
 
   span = {start, end};
   return FastMatchStatus::Match;
+}
+
+FastMatchStatus match_span_fast(RegexInternal &internal, cpp::string_view input,
+                                MatchSpan &span, int eflags) {
+  return match_span_fast(internal.pool, internal.root, internal.reversed_root,
+                         input, span, internal.cflags, eflags,
+                         ensure_dfa_cache(internal));
 }
 
 MatchResult match_span_antimirov(const ExprPool &pool, const ExprId pattern,
@@ -1667,6 +2135,14 @@ MatchResult match_span(ExprPool &pool, const ExprId pattern,
   if (st == FastMatchStatus::FallbackNFA)
     return match_span_antimirov(pool, pattern, reversed_pattern, input, span,
                                 cflags, eflags);
+  return fast_status_to_result(st);
+}
+
+MatchResult match_span(RegexInternal &internal, cpp::string_view input,
+                       MatchSpan &span, int eflags) {
+  FastMatchStatus st = match_span_fast(internal, input, span, eflags);
+  if (st == FastMatchStatus::FallbackNFA)
+    return match_span_antimirov(internal, input, span, eflags);
   return fast_status_to_result(st);
 }
 
