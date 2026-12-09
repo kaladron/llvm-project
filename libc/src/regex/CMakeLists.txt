@@ -20,6 +20,7 @@ add_entrypoint_object(
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_parser
     libc.src.__support.regex.regex_submatch
+    libc.src.string.string_utils
   CXX_STANDARD
     20
 )

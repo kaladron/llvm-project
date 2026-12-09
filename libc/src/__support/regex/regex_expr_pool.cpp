@@ -656,10 +656,14 @@ ErrorOr<ExprId> ExprPool::make_byte_set(const ByteSet &bs) {
   }
 
   if (!frozen) {
+    if (byte_set_count >= MAX_BYTE_SETS)
+      return Error(REG_ESPACE);
     if (byte_set_count == byte_set_capacity) {
       size_t new_cap = byte_set_capacity == 0
                            ? INITIAL_BYTE_SETS_CAPACITY
                            : byte_set_capacity * GROWTH_FACTOR;
+      new_cap = cpp::min(new_cap, MAX_BYTE_SETS);
+      LIBC_ASSERT(new_cap > byte_set_capacity);
       auto new_sets = make_unique<ByteSet[]>(new_cap);
       if (!new_sets)
         return Error(REG_ESPACE);
@@ -684,10 +688,16 @@ ErrorOr<ExprId> ExprPool::make_byte_set(const ByteSet &bs) {
     ++g1_id;
   }
 
+  if (base_byte_set_count >= MAX_BYTE_SETS ||
+      gen1_byte_set_count >= MAX_BYTE_SETS - base_byte_set_count)
+    return Error(REG_ESPACE);
   if (gen1_byte_set_count == gen1_byte_set_capacity) {
+    const size_t max_g1 = MAX_BYTE_SETS - base_byte_set_count;
     size_t new_cap = gen1_byte_set_capacity == 0
                          ? INITIAL_BYTE_SETS_CAPACITY
                          : gen1_byte_set_capacity * GROWTH_FACTOR;
+    new_cap = cpp::min(new_cap, max_g1);
+    LIBC_ASSERT(new_cap > gen1_byte_set_capacity);
     auto new_sets = make_unique<ByteSet[]>(new_cap);
     if (!new_sets)
       return Error(REG_ESPACE);

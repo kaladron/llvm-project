@@ -824,3 +824,57 @@ TEST(LlvmLibcRegexExprTest, GenerationalFreezeFlushAndReset) {
   EXPECT_TRUE(pool.get_base(base_root) == pool.get(base_root));
   EXPECT_EQ(b.cat(a, b.cat(base_bs, b_lit)), base_root);
 }
+
+TEST(LlvmLibcRegexExprTest, ByteSetLimit) {
+  using LIBC_NAMESPACE::ErrorOr;
+  ExprPool pool;
+  // Build distinct 3-bit ByteSets so they do not fold into 1/2-byte Literals:
+  // bit 0 is always set, plus two distinct bits from (idx / 64, idx % 64).
+  auto triple_set = [](size_t idx) -> ByteSet {
+    ByteSet bs;
+    bs.set(0);
+    bs.set(1 + (idx / 64));
+    bs.set(128 + (idx % 64));
+    return bs;
+  };
+
+  ExprId first_id = INVALID_EXPR_ID;
+  ExprId last_id = INVALID_EXPR_ID;
+  for (size_t i = 0; i < ExprPool::MAX_BYTE_SETS; ++i) {
+    ErrorOr<ExprId> res = pool.make_byte_set(triple_set(i));
+    ASSERT_TRUE(res.has_value());
+    if (i == 0)
+      first_id = *res;
+    if (i == ExprPool::MAX_BYTE_SETS - 1)
+      last_id = *res;
+  }
+  EXPECT_EQ(pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
+
+  // Deduplication hits against existing ByteSets still succeed at the cap.
+  ErrorOr<ExprId> hit_first = pool.make_byte_set(triple_set(0));
+  ASSERT_TRUE(hit_first.has_value());
+  EXPECT_EQ(*hit_first, first_id);
+  ErrorOr<ExprId> hit_last =
+      pool.make_byte_set(triple_set(ExprPool::MAX_BYTE_SETS - 1));
+  ASSERT_TRUE(hit_last.has_value());
+  EXPECT_EQ(*hit_last, last_id);
+  EXPECT_EQ(pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
+
+  // 0-bit, 1-bit, and 2-bit sets fold before the ByteSet table and still work.
+  ByteSet empty_bs;
+  ErrorOr<ExprId> empty_res = pool.make_byte_set(empty_bs);
+  ASSERT_TRUE(empty_res.has_value());
+  EXPECT_EQ(*empty_res, EMPTY_SET_ID);
+  ByteSet one_bs;
+  one_bs.set('x');
+  ErrorOr<ExprId> one_res = pool.make_byte_set(one_bs);
+  ASSERT_TRUE(one_res.has_value());
+  EXPECT_EQ(pool.get(*one_res).kind, ExprKind::Literal);
+
+  // One additional distinct multi-bit ByteSet exceeds MAX_BYTE_SETS.
+  ErrorOr<ExprId> over =
+      pool.make_byte_set(triple_set(ExprPool::MAX_BYTE_SETS));
+  ASSERT_FALSE(over.has_value());
+  EXPECT_EQ(over.error(), REG_ESPACE);
+  EXPECT_EQ(pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
+}

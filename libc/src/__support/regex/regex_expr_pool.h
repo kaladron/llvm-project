@@ -168,8 +168,13 @@ public:
   /// Maximum runtime Generation-1 nodes allowed before triggering an in-place
   /// zero-allocation topological flush.
   static constexpr size_t RUNTIME_FLUSH_THRESHOLD = 1024;
+  /// Maximum distinct multi-bit ByteSets interned across Gen-0 and Gen-1
+  /// (32 KiB max table footprint and bounded linear deduplication).
+  static constexpr size_t MAX_BYTE_SETS = 1024;
   static_assert(MAX_NODE_LIMIT * 2 < UINT32_MAX,
                 "Node limits must fit in 32-bit ExprId");
+  static_assert(MAX_BYTE_SETS < UINT32_MAX,
+                "MAX_BYTE_SETS must fit in 32-bit byte_set_id");
 
   constexpr ExprPool() = default;
   // The implicit move operations would move the arrays, but copy their sizes,

@@ -50,3 +50,29 @@ TEST(LlvmLibcRegexLimitsTest, PoolExhaustionReturnsEspace) {
             REG_ESPACE);
   LIBC_NAMESPACE::regfree(&preg);
 }
+
+TEST(LlvmLibcRegexLimitsTest, PatternLengthCapReturnsEspace) {
+  static constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
+  // 'static' to avoid exhausting the stack on GPU targets.  Fill with
+  // "[aaa...a]" so the exact 64 KiB boundary compiles to a single Literal node
+  // with minimal heap usage.
+  LIBC_CONSTINIT static char big_pat[MAX_PATTERN_BYTES + 2]{};
+  big_pat[0] = '[';
+  for (size_t i = 1; i < MAX_PATTERN_BYTES; ++i)
+    big_pat[i] = 'a';
+  big_pat[MAX_PATTERN_BYTES] = ']';
+  big_pat[MAX_PATTERN_BYTES + 1] = '\0';
+
+  regex_t preg{};
+  // 64 KiB + 1 bytes exceeds MAX_PATTERN_BYTES before allocating RegexInternal.
+  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, big_pat, REG_EXTENDED), REG_ESPACE);
+  LIBC_NAMESPACE::regfree(&preg);
+
+  // Exact 64 KiB compiles and matches cleanly.
+  big_pat[MAX_PATTERN_BYTES - 1] = ']';
+  big_pat[MAX_PATTERN_BYTES] = '\0';
+  ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, big_pat, REG_EXTENDED), 0);
+  EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 0, nullptr, 0), 0);
+  EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "b", 0, nullptr, 0), REG_NOMATCH);
+  LIBC_NAMESPACE::regfree(&preg);
+}

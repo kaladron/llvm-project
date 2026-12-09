@@ -28,10 +28,16 @@
 #include "src/__support/regex/regex_matcher.h"
 #include "src/__support/regex/regex_parser.h"
 #include "src/__support/regex/regex_submatch.h"
+#include "src/string/string_utils.h"
 
 namespace LIBC_NAMESPACE_DECL {
 
 namespace {
+
+// Cap raw pattern length to reject untrusted megabyte patterns that allocate
+// few AST nodes (such as repeated bracket elements or redundant branches)
+// before allocating RegexInternal or running an unbounded strlen.
+static constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
 
 // Scans pattern for an unescaped backslash followed by '1'-'9' outside bracket
 // expressions, avoiding unnecessary SubmatchTree allocation for REG_NOSUB
@@ -86,11 +92,15 @@ LLVM_LIBC_FUNCTION(int, regcomp,
        ~(REG_EXTENDED | REG_ICASE | REG_NOSUB | REG_NEWLINE | REG_NOSPEC)) != 0)
     return REG_BADPAT;
 
+  const size_t pattern_len = internal::strnlen(pattern, MAX_PATTERN_BYTES + 1);
+  if (pattern_len > MAX_PATTERN_BYTES)
+    return REG_ESPACE;
+
   auto internal = make_unique<regex::RegexInternal>();
   if (!internal)
     return REG_ESPACE;
 
-  const cpp::string_view pattern_view(pattern);
+  const cpp::string_view pattern_view(pattern, pattern_len);
   cpp::unique_ptr<regex::SubmatchTree> submatch;
   // Build SubmatchTree when submatch offsets may be requested and the pattern
   // contains '(' (covering both ERE '(' and BRE '\('), or whenever a potential
