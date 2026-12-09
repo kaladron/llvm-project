@@ -90,6 +90,7 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
       libc.src.__support.time.abs_timeout
       libc.src.__support.time.monotonicity
       libc.src.__support.CPP.optional
+      libc.src.__support.CPP.type_traits
       libc.hdr.types.pid_t
   )
 

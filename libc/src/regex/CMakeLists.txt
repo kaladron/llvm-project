@@ -37,7 +37,7 @@ add_entrypoint_object(
     libc.hdr.types.regoff_t
     libc.hdr.types.size_t
     libc.src.__support.CPP.limits
-    libc.src.__support.CPP.mutex
+    libc.src.__support.CPP.optional
     libc.src.__support.CPP.span
     libc.src.__support.CPP.string_view
     libc.src.__support.libc_assert

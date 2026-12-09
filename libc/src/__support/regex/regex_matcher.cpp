@@ -623,11 +623,24 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
             out.end_ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
             if (need_active_state) {
               state = mc.dfa_cache->expr_at(cur_off);
+              const uint32_t gen_before = mc.dfa_cache->generation();
               FastMatchStatus st = derivative_with_flush(
                   mc, state, c, ANCHOR_NONE, out.active_state);
               if (st != FastMatchStatus::Match) {
                 out.status = st;
                 return out;
+              }
+              if (mc.dfa_cache->generation() == gen_before) {
+                const uint16_t anch_from = cache_insert_state(
+                    *mc.dfa_cache, mc.pool, state, DFACache::Mode::Anchored);
+                const uint16_t anch_to =
+                    cache_insert_state(*mc.dfa_cache, mc.pool, out.active_state,
+                                       DFACache::Mode::Anchored);
+                if (anch_from != DFACache::UNCOMPUTED &&
+                    anch_to != DFACache::UNCOMPUTED &&
+                    mc.dfa_cache->generation() == gen_before)
+                  mc.dfa_cache->set_transition(
+                      anch_from & DFACache::OFFSET_MASK, c, anch_to);
               }
             }
             return out;
@@ -654,6 +667,18 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
             if (next_tagged != DFACache::UNCOMPUTED &&
                 mc.dfa_cache->generation() == gen_before)
               mc.dfa_cache->set_transition(cur_off, c, next_tagged);
+            if (matched && need_active_state &&
+                mc.dfa_cache->generation() == gen_before) {
+              const uint16_t anch_from = cache_insert_state(
+                  *mc.dfa_cache, mc.pool, state, DFACache::Mode::Anchored);
+              const uint16_t anch_to = cache_insert_state(
+                  *mc.dfa_cache, mc.pool, d, DFACache::Mode::Anchored);
+              if (anch_from != DFACache::UNCOMPUTED &&
+                  anch_to != DFACache::UNCOMPUTED &&
+                  mc.dfa_cache->generation() == gen_before)
+                mc.dfa_cache->set_transition(anch_from & DFACache::OFFSET_MASK,
+                                             c, anch_to);
+            }
           }
           if (matched) {
             out.status = FastMatchStatus::Match;
@@ -2001,6 +2026,175 @@ ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
   } while (res == INVALID_EXPR_ID);
   LIBC_ASSERT(stack.empty() && res != INVALID_EXPR_ID);
   return res;
+}
+
+cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
+                                          cpp::string_view input, int) {
+  if (!internal.dfa_cache || !internal.dfa_cache->is_initialized() ||
+      internal.dfa_cache->anchor_mask() != 0)
+    return cpp::nullopt;
+  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+  if (internal.pool.get_base(internal.root).nullable_mask != NULLABLE_NEVER)
+    return MatchResult::Match;
+
+  const DFACache &cache = *internal.dfa_cache;
+  const uint16_t start_tagged =
+      cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
+  if (start_tagged == DFACache::UNCOMPUTED)
+    return cpp::nullopt;
+  uint16_t cur_off = start_tagged & DFACache::OFFSET_MASK;
+  for (size_t pos = 0; pos < input.size(); ++pos) {
+    const uint16_t cell = cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+    if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                    (cell & ~DFACache::OFFSET_MASK) == 0)) {
+      cur_off = cell;
+      continue;
+    }
+    if ((cell & DFACache::MATCH_BIT) != 0)
+      return MatchResult::Match;
+    return cpp::nullopt;
+  }
+  return MatchResult::NoMatch;
+}
+
+cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
+                                               cpp::string_view input,
+                                               MatchSpan &span, int) {
+  if (!internal.dfa_cache || !internal.dfa_cache->is_initialized() ||
+      internal.dfa_cache->anchor_mask() != 0)
+    return cpp::nullopt;
+  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+
+  const DFACache &cache = *internal.dfa_cache;
+  size_t first_end = 0;
+  uint16_t active_off = 0;
+  bool active_dead = true;
+  if (internal.pool.get_base(internal.root).nullable_mask == NULLABLE_NEVER) {
+    const uint16_t start_tagged =
+        cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
+    if (start_tagged == DFACache::UNCOMPUTED)
+      return cpp::nullopt;
+    uint16_t cur_off = start_tagged & DFACache::OFFSET_MASK;
+    bool found = false;
+    for (size_t pos = 0; pos < input.size(); ++pos) {
+      const uint8_t c = static_cast<uint8_t>(input[pos]);
+      const uint16_t cell = cache.step(cur_off, c);
+      if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
+                      (cell & ~DFACache::OFFSET_MASK) == 0)) {
+        cur_off = cell;
+        continue;
+      }
+      if ((cell & DFACache::MATCH_BIT) != 0) {
+        first_end = pos + 1;
+        const uint16_t anch_from =
+            cache.lookup(cache.expr_at(cur_off), DFACache::Mode::Anchored);
+        if (anch_from == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        const uint16_t act_cell =
+            cache.step(anch_from & DFACache::OFFSET_MASK, c);
+        if (act_cell == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        active_off = act_cell & DFACache::OFFSET_MASK;
+        active_dead = (act_cell & DFACache::DEAD_BIT) != 0;
+        found = true;
+        break;
+      }
+      return cpp::nullopt;
+    }
+    if (!found)
+      return MatchResult::NoMatch;
+  }
+
+  size_t start = 0;
+  if (first_end > 0) {
+    size_t horizon = first_end;
+    if (!active_dead) {
+      uint16_t cur_off = active_off;
+      for (size_t pos = first_end; pos < input.size(); ++pos) {
+        const uint16_t cell =
+            cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+        if (cell == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        if ((cell & DFACache::MATCH_BIT) != 0)
+          horizon = pos + 1;
+        if ((cell & DFACache::DEAD_BIT) != 0)
+          break;
+        cur_off = cell & DFACache::OFFSET_MASK;
+      }
+    }
+
+    start = first_end;
+    ExprId rev_expr = internal.reversed_root;
+    size_t pos = horizon;
+    if (pos > first_end) {
+      const uint16_t rev_tagged =
+          cache.lookup(rev_expr, DFACache::Mode::UnanchoredRev);
+      if (rev_tagged == DFACache::UNCOMPUTED)
+        return cpp::nullopt;
+      uint16_t cur_off = rev_tagged & DFACache::OFFSET_MASK;
+      while (pos > first_end) {
+        --pos;
+        const uint16_t cell =
+            cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+        if (cell == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        cur_off = cell & DFACache::OFFSET_MASK;
+      }
+      rev_expr = cache.expr_at(cur_off);
+    }
+    if (pos > 0 && rev_expr != EMPTY_SET_ID && rev_expr != EMPTY_STR_ID) {
+      const uint16_t rev_tagged =
+          cache.lookup(rev_expr, DFACache::Mode::Anchored);
+      if (rev_tagged == DFACache::UNCOMPUTED)
+        return cpp::nullopt;
+      uint16_t cur_off = rev_tagged & DFACache::OFFSET_MASK;
+      while (pos > 0) {
+        --pos;
+        const uint16_t cell =
+            cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+        if (cell == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        if ((cell & DFACache::MATCH_BIT) != 0)
+          start = pos;
+        if ((cell & DFACache::DEAD_BIT) != 0)
+          break;
+        cur_off = cell & DFACache::OFFSET_MASK;
+      }
+    }
+  }
+
+  size_t end = start;
+  const uint16_t fwd_tagged =
+      cache.lookup(internal.root, DFACache::Mode::Anchored);
+  if (fwd_tagged == DFACache::UNCOMPUTED)
+    return cpp::nullopt;
+  uint16_t cur_off = fwd_tagged & DFACache::OFFSET_MASK;
+  if (cache.is_universal_star_at(cur_off)) {
+    end = input.size();
+  } else if ((fwd_tagged & DFACache::DEAD_BIT) == 0) {
+    for (size_t pos = start; pos < input.size(); ++pos) {
+      const uint16_t cell =
+          cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+      if (cell == DFACache::UNCOMPUTED)
+        return cpp::nullopt;
+      const uint16_t next_off = cell & DFACache::OFFSET_MASK;
+      if ((cell & DFACache::MATCH_BIT) != 0) {
+        end = pos + 1;
+        if (LIBC_UNLIKELY(cache.is_universal_star_at(next_off))) {
+          end = input.size();
+          break;
+        }
+      }
+      if ((cell & DFACache::DEAD_BIT) != 0)
+        break;
+      cur_off = next_off;
+    }
+  }
+
+  span = {start, end};
+  return MatchResult::Match;
 }
 
 FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,

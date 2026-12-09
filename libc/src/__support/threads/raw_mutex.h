@@ -10,6 +10,7 @@
 
 #include "hdr/errno_macros.h"
 #include "src/__support/CPP/optional.h"
+#include "src/__support/CPP/type_traits.h"
 #include "src/__support/common.h"
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
@@ -60,9 +61,12 @@ private:
   }
 
   // Return true if the lock is acquired. Return false if timeout happens before
-  // the lock is acquired.
-  LIBC_INLINE bool lock_slow(cpp::optional<Futex::Timeout> timeout,
-                             bool is_pshared, unsigned spin_count) {
+  // the lock is acquired.  Templated on TimeoutT so untimed cpp::nullopt_t
+  // callers avoid referencing ensure_monotonicity() / clock_gettime() even at
+  // -O0.
+  template <typename TimeoutT = cpp::optional<Futex::Timeout>>
+  LIBC_INLINE bool lock_slow(TimeoutT timeout, bool is_pshared,
+                             unsigned spin_count) {
     FutexWordType state = spin(spin_count);
     // Before go into contention state, try to grab the lock.
     if (state == UNLOCKED &&
@@ -70,9 +74,11 @@ private:
                                       cpp::MemoryOrder::RELAXED))
       return true;
 #ifdef LIBC_COPT_TIMEOUT_ENSURE_MONOTONICITY
-    /* ADL should kick in */
-    if (timeout)
-      ensure_monotonicity(*timeout);
+    if constexpr (!cpp::is_same_v<TimeoutT, cpp::nullopt_t>) {
+      /* ADL should kick in */
+      if (timeout)
+        ensure_monotonicity(*timeout);
+    }
 #endif
     for (;;) {
       // Try to grab the lock if it is unlocked. Mark the contention flag if it
@@ -82,8 +88,10 @@ private:
         return true;
       // Contention persists. Park the thread and wait for further notification.
       ErrorOr<int> res = futex.wait(IN_CONTENTION, timeout, is_pshared);
-      if (!res.has_value() && res.error() == ETIMEDOUT)
-        return false;
+      if constexpr (!cpp::is_same_v<TimeoutT, cpp::nullopt_t>) {
+        if (!res.has_value() && res.error() == ETIMEDOUT)
+          return false;
+      }
 
       // Continue to spin after waking up.
       state = spin(spin_count);
@@ -104,8 +112,14 @@ public:
         expected, LOCKED, cpp::MemoryOrder::ACQUIRE, cpp::MemoryOrder::RELAXED);
   }
   LIBC_INLINE bool
-  lock(cpp::optional<Futex::Timeout> timeout = cpp::nullopt,
-       bool is_shared = false,
+  lock(cpp::nullopt_t = cpp::nullopt, bool is_shared = false,
+       unsigned spin_count = LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT) {
+    if (LIBC_LIKELY(try_lock()))
+      return true;
+    return lock_slow(cpp::nullopt, is_shared, spin_count);
+  }
+  LIBC_INLINE bool
+  lock(cpp::optional<Futex::Timeout> timeout, bool is_shared = false,
        unsigned spin_count = LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT) {
     // Timeout will not be checked if immediate lock is possible.
     if (LIBC_LIKELY(try_lock()))

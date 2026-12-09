@@ -15,15 +15,85 @@
 #define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_INTERNAL_H
 
 #include "src/__support/CPP/unique_ptr.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
 #include "src/__support/regex/regex_submatch.h"
+
+#if defined(LIBC_THREAD_MODE) && LIBC_THREAD_MODE == LIBC_THREAD_MODE_SINGLE
+#define LIBC_REGEX_LOCK_MODE_NOOP 1
+#elif (defined(__linux__) || defined(__APPLE__)) &&                            \
+    (!defined(LIBC_THREAD_MODE) ||                                             \
+     LIBC_THREAD_MODE == LIBC_THREAD_MODE_PLATFORM)
+#define LIBC_REGEX_LOCK_MODE_RAW_RWLOCK 1
+#include "src/__support/threads/raw_rwlock.h"
+#else
 #include "src/__support/threads/spin_lock.h"
+#endif
 
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
+
+/// Platform-dispatched reader/writer lock for RegexInternal.
+/// Uses NoopLock under LIBC_THREAD_MODE_SINGLE (zero instructions on
+/// GPU/baremetal), RawRwLock on futex platforms (OS-parked waiters and shared
+/// multi-core reads on warm DFACache hits), and SpinLock elsewhere.
+class RegexLock {
+#if defined(LIBC_REGEX_LOCK_MODE_NOOP)
+public:
+  LIBC_INLINE constexpr RegexLock() = default;
+  LIBC_INLINE void read_lock() {}
+  LIBC_INLINE void write_lock() {}
+  LIBC_INLINE void unlock() {}
+#elif defined(LIBC_REGEX_LOCK_MODE_RAW_RWLOCK)
+  RawRwLock rw{};
+
+public:
+  LIBC_INLINE constexpr RegexLock() = default;
+  LIBC_INLINE void read_lock() {
+    while (rw.read_lock() != RawRwLock::LockResult::Success)
+      sleep_briefly();
+  }
+  LIBC_INLINE void write_lock() { (void)rw.write_lock(); }
+  LIBC_INLINE void unlock() { (void)rw.unlock(); }
+#else
+  SpinLock spin{};
+
+public:
+  LIBC_INLINE constexpr RegexLock() = default;
+  LIBC_INLINE void read_lock() { spin.lock(); }
+  LIBC_INLINE void write_lock() { spin.lock(); }
+  LIBC_INLINE void unlock() { spin.unlock(); }
+#endif
+};
+
+/// Scoped shared read lock guard for warm DFACache lookups.
+class RegexReadGuard {
+  RegexLock &lock;
+
+public:
+  LIBC_INLINE explicit RegexReadGuard(RegexLock &l) : lock(l) {
+    lock.read_lock();
+  }
+  LIBC_INLINE ~RegexReadGuard() { lock.unlock(); }
+  RegexReadGuard(const RegexReadGuard &) = delete;
+  RegexReadGuard &operator=(const RegexReadGuard &) = delete;
+};
+
+/// Scoped exclusive write lock guard for cold transitions and Gen-1 flushes.
+class RegexWriteGuard {
+  RegexLock &lock;
+
+public:
+  LIBC_INLINE explicit RegexWriteGuard(RegexLock &l) : lock(l) {
+    lock.write_lock();
+  }
+  LIBC_INLINE ~RegexWriteGuard() { lock.unlock(); }
+  RegexWriteGuard(const RegexWriteGuard &) = delete;
+  RegexWriteGuard &operator=(const RegexWriteGuard &) = delete;
+};
 
 /// Internal state stored in regex_t::__internal after a successful regcomp.
 struct RegexInternal {
@@ -36,9 +106,9 @@ struct RegexInternal {
   ExprId reversed_root = INVALID_EXPR_ID;
   /// Compilation flags passed to regcomp.
   int cflags = 0;
-  /// Lock serialising lazy derivative interning and DFA cache population across
-  /// concurrent regexec calls sharing the same const regex_t*.
-  SpinLock lock{};
+  /// Reader/writer lock coordinating warm DFACache reads with cold derivative
+  /// interning and generational flushes across concurrent regexec calls.
+  RegexLock lock{};
   /// Immutable parse tree for span-restricted subgroup capture and
   /// backreference matching (null when REG_NOSUB is set with no live
   /// backreferences, or when re_nsub == 0).

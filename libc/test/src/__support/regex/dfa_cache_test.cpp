@@ -123,23 +123,28 @@ TEST(LlvmLibcRegexDfaCacheTest, WarmStabilisationAndEviction) {
   ASSERT_NE(ri.dfa_cache.get(), nullptr);
   EXPECT_GT(ri.dfa_cache->cached_states(), uint16_t(0));
 
-  // Warm with a non-matching and matching input across all byte classes.
+  // Warm with both non-matching and multi-digit matching inputs across all
+  // byte classes, then verify 200 read-only warm calls hit with 0 misses.
   EXPECT_EQ(LIBC_NAMESPACE::regex::match(ri, "___:abc 999"),
             MatchResult::NoMatch);
-  ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "zz:0", sp),
+  ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "  hello:987654  ", sp),
             MatchResult::Match);
-  EXPECT_EQ(sp.start, size_t(0));
-  EXPECT_EQ(sp.end, size_t(4));
+  EXPECT_EQ(sp.start, size_t(2));
+  EXPECT_EQ(sp.end, size_t(14));
 
   const size_t warm_nodes = ri.pool.size();
   const uint16_t warm_states = ri.dfa_cache->cached_states();
   for (int i = 0; i < 200; ++i) {
-    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "  hello:987654  ", sp),
-              MatchResult::Match);
+    auto warm_span =
+        LIBC_NAMESPACE::regex::try_match_span_warm(ri, "  world:1234567  ", sp);
+    ASSERT_TRUE(warm_span.has_value());
+    EXPECT_EQ(*warm_span, MatchResult::Match);
     EXPECT_EQ(sp.start, size_t(2));
-    EXPECT_EQ(sp.end, size_t(14));
-    EXPECT_EQ(LIBC_NAMESPACE::regex::match(ri, "no_digits_here_12345"),
-              MatchResult::NoMatch);
+    EXPECT_EQ(sp.end, size_t(15));
+    auto warm_nomatch =
+        LIBC_NAMESPACE::regex::try_match_warm(ri, "no_digits_here_12345");
+    ASSERT_TRUE(warm_nomatch.has_value());
+    EXPECT_EQ(*warm_nomatch, MatchResult::NoMatch);
   }
   EXPECT_EQ(ri.pool.size(), warm_nodes);
   EXPECT_EQ(ri.dfa_cache->cached_states(), warm_states);

@@ -112,6 +112,11 @@ add_header_library(
     libc.src.__support.math_extras
 )
 
+set(regex_lock_dep libc.src.__support.threads.spin_lock)
+if(TARGET libc.src.__support.threads.raw_rwlock)
+  set(regex_lock_dep libc.src.__support.threads.raw_rwlock)
+endif()
+
 add_header_library(
   regex_internal
   HDRS
@@ -121,8 +126,9 @@ add_header_library(
     .regex_expr_pool
     .regex_submatch
     libc.src.__support.CPP.unique_ptr
+    libc.src.__support.macros.attributes
     libc.src.__support.macros.config
-    libc.src.__support.threads.spin_lock
+    ${regex_lock_dep}
 )
 
 add_object_library(
@@ -142,6 +148,7 @@ add_object_library(
     libc.src.__support.CPP.algorithm
     libc.src.__support.CPP.array
     libc.src.__support.CPP.new
+    libc.src.__support.CPP.optional
     libc.src.__support.CPP.span
     libc.src.__support.CPP.string_view
     libc.src.__support.CPP.type_traits

@@ -15,6 +15,7 @@
 #define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_MATCHER_H
 
 #include "hdr/types/size_t.h"
+#include "src/__support/CPP/optional.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/error_or.h"
 #include "src/__support/macros/attributes.h"
@@ -50,6 +51,21 @@ enum class FastMatchStatus {
   OutOfMemory,
   FallbackNFA,
 };
+
+/// Attempts to evaluate match() strictly read-only against a warm DFACache
+/// (safe under RegexReadGuard shared across concurrent threads).  Returns
+/// cpp::nullopt if the cache is uninitialised, anchors apply, or a cold
+/// transition is encountered.
+cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
+                                          cpp::string_view input,
+                                          int eflags = 0);
+
+/// Attempts to evaluate match_span() strictly read-only against a warm DFACache
+/// (safe under RegexReadGuard).  Returns cpp::nullopt on any cache miss or
+/// boundary requiring derivative evaluation under RegexWriteGuard.
+cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
+                                               cpp::string_view input,
+                                               MatchSpan &span, int eflags = 0);
 
 /// Evaluates whether pattern matches any substring of input using lazy
 /// Brzozowski derivatives with bounded generational Gen-1 flushing and optional
