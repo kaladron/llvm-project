@@ -34,6 +34,7 @@ using LIBC_NAMESPACE::regex::derivative;
 using LIBC_NAMESPACE::regex::EMPTY_SET_ID;
 using LIBC_NAMESPACE::regex::EMPTY_STR_ID;
 using LIBC_NAMESPACE::regex::ExprId;
+using LIBC_NAMESPACE::regex::ExprKind;
 using LIBC_NAMESPACE::regex::INVALID_EXPR_ID;
 using LIBC_NAMESPACE::regex::match;
 using LIBC_NAMESPACE::regex::match_span;
@@ -91,13 +92,23 @@ TEST(LlvmLibcRegexMatcherLimitsTest, MultiByteChainReuseAndAltDerivative) {
 
 TEST(LlvmLibcRegexMatcherLimitsTest, DeepAltSpine) {
   // 64 two-letter branches: 0..59 start with 'a', 60..63 with 'b'.  The walk
-  // goes down the right side of every Alt with that Alt's left result saved.
+  // goes down the right side of every Alt with that Alt's left result saved,
+  // and char-matcher merging collapses the 60 and 4 single-byte tails into one
+  // ByteSet each.
   ExprBuilder b;
   ExprId spine = EMPTY_SET_ID;
   for (size_t i = 0; i < 64; ++i)
     spine = b.alt(spine, b.distinct_branch(i));
-  EXPECT_EQ(b.verify_alt_spine(deriv(b, spine, 'a')), size_t(60));
-  EXPECT_EQ(b.verify_alt_spine(deriv(b, spine, 'b')), size_t(4));
+  const ExprId da = deriv(b, spine, 'a');
+  const ExprId db = deriv(b, spine, 'b');
+  EXPECT_EQ(b.get(da).kind, ExprKind::ByteSet);
+  EXPECT_EQ(b.get(db).kind, ExprKind::ByteSet);
+  EXPECT_EQ(deriv(b, da, '!'), EMPTY_STR_ID);
+  EXPECT_EQ(deriv(b, da, static_cast<char>('!' + 59)), EMPTY_STR_ID);
+  EXPECT_EQ(deriv(b, da, static_cast<char>('!' + 60)), EMPTY_SET_ID);
+  EXPECT_EQ(deriv(b, db, '!'), EMPTY_STR_ID);
+  EXPECT_EQ(deriv(b, db, '$'), EMPTY_STR_ID);
+  EXPECT_EQ(deriv(b, db, '%'), EMPTY_SET_ID);
   EXPECT_EQ(deriv(b, spine, 'x'), EMPTY_SET_ID);
 }
 

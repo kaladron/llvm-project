@@ -39,12 +39,12 @@ struct MatchSpan {
   size_t end = 0;
 };
 
-/// Computes the Brzozowski derivative D_c(id) with respect to character c
-/// when stepping across c from a boundary position with active anchor mask
+/// Computes the Brzozowski derivative D_c(id) with respect to byte c when
+/// stepping across c from a boundary position with active anchor mask
 /// ctx_before.
 ///
 /// Formally, D_c(L) = { w | c . w in L }.
-ErrorOr<ExprId> derivative(ExprId id, char c, ExprPool &pool,
+ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
                            uint8_t ctx_before = ANCHOR_NONE);
 
 /// Returns an expression that matches the reverse of every string id matches,

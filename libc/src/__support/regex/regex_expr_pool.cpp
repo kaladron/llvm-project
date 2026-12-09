@@ -16,6 +16,7 @@
 #include "hdr/stdint_proxy.h"
 #include "src/__support/CPP/algorithm.h"
 #include "src/__support/CPP/array.h"
+#include "src/__support/CPP/bit.h"
 #include "src/__support/CPP/optional.h"
 #include "src/__support/CPP/utility.h"
 #include "src/__support/blockstore.h"
@@ -44,7 +45,7 @@ uint32_t hash_expr(const Expr e, uint32_t seed) {
   case ExprKind::EmptyStr:
     break;
   case ExprKind::Literal:
-    key.payload = static_cast<uint8_t>(e.ch);
+    key.payload = cpp::bit_cast<uint16_t>(e.lit);
     break;
   case ExprKind::Anchor:
     key.payload = e.anchor_mask;
@@ -56,12 +57,11 @@ uint32_t hash_expr(const Expr e, uint32_t seed) {
     key.payload = e.body;
     break;
   case ExprKind::Repeat:
-    key.payload = (static_cast<uint64_t>(e.rep.body) << 32) |
-                  (static_cast<uint64_t>(e.rep.min) << 16) | e.rep.max;
+    key.payload = cpp::bit_cast<uint64_t>(e.rep);
     break;
   case ExprKind::Concat:
   case ExprKind::Alt:
-    key.payload = (static_cast<uint64_t>(e.bin.left) << 32) | e.bin.right;
+    key.payload = cpp::bit_cast<uint64_t>(e.bin);
     break;
   }
   hasher.update(&key, sizeof(key));
@@ -267,8 +267,11 @@ ErrorOr<ExprId> ExprPool::empty_str() {
     return Error(REG_ESPACE);
   return EMPTY_STR_ID;
 }
-ErrorOr<ExprId> ExprPool::make_lit(char c) {
+ErrorOr<ExprId> ExprPool::make_lit(uint8_t c) {
   return intern(Expr::make_literal(c));
+}
+ErrorOr<ExprId> ExprPool::make_case_lit(uint8_t c1, uint8_t c2) {
+  return intern(Expr::make_case_literal(c1, c2));
 }
 ErrorOr<ExprId> ExprPool::make_anchor(uint8_t mask) {
   if (mask == 0 || (mask & ~ALL_ANCHORS_MASK) != 0)
@@ -278,19 +281,25 @@ ErrorOr<ExprId> ExprPool::make_anchor(uint8_t mask) {
 
 ErrorOr<ExprId> ExprPool::make_byte_set(const ByteSet &bs) {
   size_t count = 0;
-  size_t last_bit = 0;
+  uint8_t first_bit = 0;
+  uint8_t second_bit = 0;
   for (size_t b = 0; b < BYTE_SET_BITS; ++b) {
     if (bs.test(b)) {
+      if (count == 0)
+        first_bit = static_cast<uint8_t>(b);
+      else if (count == 1)
+        second_bit = static_cast<uint8_t>(b);
       ++count;
-      last_bit = b;
-      if (count > 1)
+      if (count > 2)
         break;
     }
   }
   if (count == 0)
     return empty_set();
   if (count == 1)
-    return make_lit(static_cast<char>(last_bit));
+    return make_lit(first_bit);
+  if (count == 2)
+    return make_case_lit(first_bit, second_bit);
 
   uint32_t bs_id = 0;
   for (const ByteSet &existing : active_byte_sets()) {
@@ -421,7 +430,8 @@ ErrorOr<ExprId> ExprPool::intern_alt_node(ExprId l, ExprId r) {
   LIBC_ASSERT(l < ((re.kind == ExprKind::Alt) ? re.bin.left : r));
   return intern(Expr::make_alt(
       l, r, static_cast<uint8_t>(le.nullable_mask | re.nullable_mask),
-      le.can_coalesce || re.can_coalesce,
+      le.can_coalesce || re.can_coalesce || is_char_matcher(le.kind) ||
+          is_char_matcher(re.kind),
       cpp::max(le.rep_expansion, re.rep_expansion)));
 }
 
@@ -512,7 +522,28 @@ bool nullable_concat_subsumes(ExprId container, ExprId sub,
   return true;
 }
 
+// Merges two single-byte character matchers (Literal or ByteSet) into a single
+// Literal (1-2 matched bytes) or ByteSet (>= 3 matched bytes).
+ErrorOr<ExprId> merge_char_matchers(const Expr ae, const Expr be,
+                                    ExprPool &pool) {
+  auto add_bits = [&](const Expr e, ByteSet &out) {
+    if (e.kind == ExprKind::Literal) {
+      out.set(e.lit.lo);
+      out.set(e.lit.hi);
+    } else {
+      LIBC_ASSERT(e.kind == ExprKind::ByteSet);
+      out |= pool.get_byte_set(e.byte_set_id);
+    }
+  };
+  ByteSet merged;
+  add_bits(ae, merged);
+  add_bits(be, merged);
+  return pool.make_byte_set(merged);
+}
+
 // Coalesces and subsumes compatible branch pairs in make_alt:
+//   - Char-matcher merging: Literal/ByteSet | Literal/ByteSet -> single
+//     Literal or ByteSet
 //   - EmptyStr stripping: ε | X -> X when X.nullable_mask == NULLABLE_ALWAYS
 //   - AltSub subsumption: R | P·R -> P·R and R | R·S -> R·S for unconditionally
 //     nullable P or S (collapsing (a?)^N b derivative growth from O(N^2) to
@@ -526,6 +557,8 @@ ErrorOr<ExprId> coalesce_alt_pair(ExprId a, ExprId b, ExprPool &pool) {
 
   Expr ae = pool.get(a);
   Expr be = pool.get(b);
+  if (is_char_matcher(ae.kind) && is_char_matcher(be.kind))
+    return merge_char_matchers(ae, be, pool);
   if (!ae.can_coalesce && !be.can_coalesce)
     return INVALID_EXPR_ID;
 
@@ -779,8 +812,13 @@ ErrorOr<ExprId> ExprPool::coalesce_into_spine(ExprId item, ExprId spine) {
     // only when a merge hits so non-coalescing scans allocate nothing.
     ExprId scan = tail;
     while (scan != EMPTY_SET_ID) {
-      // Alt::can_coalesce summarizes the entire remaining sub-spine.
-      if (!get(acc_item).can_coalesce && !get(scan).can_coalesce)
+      // Alt::can_coalesce summarizes the entire remaining sub-spine; a single
+      // trailing char-matcher leaf can still merge with a char-matcher
+      // acc_item.
+      const Expr ace = get(acc_item);
+      const Expr sce = get(scan);
+      if (!ace.can_coalesce && !sce.can_coalesce &&
+          !(is_char_matcher(ace.kind) && is_char_matcher(sce.kind)))
         break;
       ExprId next_scan = scan;
       const ExprId head = pop_alt_head(next_scan, *this);
@@ -840,7 +878,8 @@ ErrorOr<ExprId> ExprPool::insert_into_spine(ExprId item, ExprId spine) {
 
   // Base case: combine two non-Alt branches directly.
   if (se.kind != ExprKind::Alt) {
-    if (ie.can_coalesce || se.can_coalesce) {
+    if (ie.can_coalesce || se.can_coalesce ||
+        (is_char_matcher(ie.kind) && is_char_matcher(se.kind))) {
       ErrorOr<bool> merged = try_coalesce_into(item, spine, *this);
       if (!merged.has_value())
         return Error(merged.error());

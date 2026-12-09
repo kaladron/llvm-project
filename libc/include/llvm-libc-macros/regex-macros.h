@@ -19,6 +19,7 @@
 #define REG_ICASE 2
 #define REG_NOSUB 4
 #define REG_NEWLINE 8
+#define REG_NOSPEC 16
 
 // regexec eflags
 #define REG_NOTBOL 1

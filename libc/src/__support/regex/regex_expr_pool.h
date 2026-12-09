@@ -202,8 +202,10 @@ public:
   ErrorOr<ExprId> empty_set();
   /// Returns an EmptyStr node.
   ErrorOr<ExprId> empty_str();
-  /// Creates or returns an existing Literal node for the given character.
-  ErrorOr<ExprId> make_lit(char c);
+  /// Creates or returns an existing Literal node for the given byte.
+  ErrorOr<ExprId> make_lit(uint8_t c);
+  /// Creates or returns an existing Literal node matching either c1 or c2.
+  ErrorOr<ExprId> make_case_lit(uint8_t c1, uint8_t c2);
   /// Creates or returns an existing Anchor node for the given AnchorKind mask.
   ErrorOr<ExprId> make_anchor(uint8_t mask);
   /// Creates or returns an existing node for the given 256-bit character set.

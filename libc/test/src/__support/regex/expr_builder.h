@@ -39,7 +39,13 @@ public:
   regex::ExprPool &raw() { return pool; }
   regex::Expr get(regex::ExprId id) const { return pool.get(id); }
 
-  regex::ExprId lit(char c) { return unwrap(pool.make_lit(c)); }
+  regex::ExprId lit(char c) {
+    return unwrap(pool.make_lit(static_cast<uint8_t>(c)));
+  }
+  regex::ExprId case_lit(char c1, char c2) {
+    return unwrap(
+        pool.make_case_lit(static_cast<uint8_t>(c1), static_cast<uint8_t>(c2)));
+  }
   regex::ExprId anchor(uint8_t mask) { return unwrap(pool.make_anchor(mask)); }
   regex::ExprId byte_set(const regex::ByteSet &bs) {
     return unwrap(pool.make_byte_set(bs));

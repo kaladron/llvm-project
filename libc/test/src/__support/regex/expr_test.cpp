@@ -80,16 +80,20 @@ TEST(LlvmLibcRegexExprTest, RecursiveInterning) {
 
 TEST(LlvmLibcRegexExprTest, ByteSetNormalizationAndDeduplication) {
   ExprBuilder b;
-  // 0-bit and 1-bit ByteSets simplify to EmptySet and Literal without
-  // allocating a ByteSet slot.
+  // 0-bit, 1-bit, and 2-bit ByteSets simplify to EmptySet, Literal, and 2-byte
+  // Literal without allocating a ByteSet slot.
   ByteSet bs;
   EXPECT_EQ(b.byte_set(bs), EMPTY_SET_ID);
   bs.set(static_cast<uint8_t>('x'));
   EXPECT_EQ(b.byte_set(bs), b.lit('x'));
+  bs.set(static_cast<uint8_t>('a'));
+  EXPECT_EQ(b.byte_set(bs), b.case_lit('a', 'x'));
+  EXPECT_EQ(b.case_lit('x', 'a'), b.case_lit('a', 'x'));
+  EXPECT_EQ(b.case_lit('a', 'a'), b.lit('a'));
   EXPECT_EQ(b.raw().num_byte_sets(), size_t(0));
 
-  // Multi-bit ByteSet allocates and deduplicates across identical sets.
-  bs.set(static_cast<uint8_t>('a'));
+  // 3+ bit ByteSet allocates and deduplicates across identical sets.
+  bs.set(static_cast<uint8_t>('z'));
   const ExprId bs1 = b.byte_set(bs);
   const ExprId bs2 = b.byte_set(bs);
   EXPECT_EQ(bs1, bs2);
@@ -102,11 +106,19 @@ TEST(LlvmLibcRegexExprTest, ByteSetNormalizationAndDeduplication) {
     ByteSet multi;
     multi.set(i);
     multi.set(static_cast<uint8_t>(i + 10));
+    multi.set(static_cast<uint8_t>(i + 20));
     ASSERT_NE(b.byte_set(multi), INVALID_EXPR_ID);
   }
   EXPECT_EQ(b.raw().num_byte_sets(), size_t(6));
   EXPECT_TRUE(Expr::make_byte_set(0) == Expr::make_byte_set(0));
   EXPECT_FALSE(Expr::make_byte_set(0) == Expr::make_byte_set(1));
+
+  // Single-byte char-matcher alternations collapse into a single Literal or
+  // ByteSet node regardless of operand order.
+  EXPECT_EQ(b.alt(b.lit('a'), b.lit('x')), b.case_lit('a', 'x'));
+  EXPECT_EQ(b.alt(b.lit('x'), b.lit('a')), b.case_lit('a', 'x'));
+  EXPECT_EQ(b.alt(b.lit('a'), b.lit('x'), b.lit('z')), bs1);
+  EXPECT_EQ(b.alt(b.lit('z'), b.case_lit('a', 'x')), bs1);
 }
 
 TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesConcat) {
@@ -591,13 +603,14 @@ TEST(LlvmLibcRegexExprTest, AltCoalesceCascadesBetweenKeptAndTail) {
 
 TEST(LlvmLibcRegexExprTest, AltCoalescedBranchPlacement) {
   ExprBuilder b;
-  // Intern in ascending ExprId order (a < b* < d < b{2,3} < f < b{1,3}) so
-  // coalesced results land at each sorted position along the spine.
-  const ExprId a = b.lit('a');
+  // Intern in ascending ExprId order (a < b* < d < b{2,3} < f < b{1,3}) using
+  // multi-byte branches for a/d/f/k/w so char-matcher merging stays orthogonal
+  // to sorted spine placement.
+  const ExprId a = b.distinct_branch(0);
   const ExprId star_b = b.star('b');
-  const ExprId d = b.lit('d');
+  const ExprId d = b.distinct_branch(1);
   const ExprId b_2_3 = b.rep('b', 2, 3);
-  const ExprId f = b.lit('f');
+  const ExprId f = b.distinct_branch(2);
   const ExprId b_1_3 = b.rep('b', 1, 3);
   ASSERT_LT(a, star_b);
   ASSERT_LT(star_b, d);
@@ -620,10 +633,10 @@ TEST(LlvmLibcRegexExprTest, AltCoalescedBranchPlacement) {
 
   // Coalesced branch lands right between skipped and remaining branches
   // (k < c{0,5} < c{0,2} < w < c{3,5}).
-  const ExprId k = b.lit('k');
+  const ExprId k = b.distinct_branch(3);
   const ExprId c_0_5 = b.rep('c', 0, 5);
   const ExprId c_0_2 = b.rep('c', 0, 2);
-  const ExprId w = b.lit('w');
+  const ExprId w = b.distinct_branch(4);
   const ExprId c_3_5 = b.rep('c', 3, 5);
   ASSERT_LT(k, c_0_5);
   ASSERT_LT(c_0_5, w);
@@ -689,7 +702,8 @@ TEST(LlvmLibcRegexExprTest, KleeneAndNullableSubsumption) {
   EXPECT_FALSE(b.is_nullable(eol, ANCHOR_NONE));
   const ExprId opt_a_or_c = b.alt(opt_a, opt_c);
   EXPECT_TRUE(b.is_nullable(opt_a_or_c, ANCHOR_NONE));
-  EXPECT_EQ(b.verify_alt_spine(opt_a_or_c), size_t(3));
+  EXPECT_EQ(opt_a_or_c, b.alt(EMPTY_STR_ID, b.case_lit('a', 'c')));
+  EXPECT_EQ(b.verify_alt_spine(opt_a_or_c), size_t(2));
 
   // Kleene star idempotence closure in make_star and make_concat:
   //   (a?)* == a*, (a · a*)* == a*, (a* · a)* == a*, (a+)* == a*,

@@ -10,6 +10,8 @@ macros:
     macro_header: regex-macros.h
   - macro_name: REG_NEWLINE
     macro_header: regex-macros.h
+  - macro_name: REG_NOSPEC
+    macro_header: regex-macros.h
   - macro_name: REG_NOTBOL
     macro_header: regex-macros.h
   - macro_name: REG_NOTEOL

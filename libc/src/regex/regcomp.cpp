@@ -42,10 +42,11 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   preg->__internal = nullptr;
   preg->re_nsub = 0;
 
-  // TODO: Enable BRE (!(cflags & REG_EXTENDED)), REG_ICASE, and REG_NOSPEC as
-  // each feature is implemented in subsequent patches.
-  if (!(cflags & REG_EXTENDED) ||
-      (cflags & ~(REG_EXTENDED | REG_NOSUB | REG_NEWLINE)) != 0)
+  // TODO: Enable BRE (!(cflags & REG_EXTENDED)) in a subsequent patch.
+  if ((cflags &
+       ~(REG_EXTENDED | REG_ICASE | REG_NOSUB | REG_NEWLINE | REG_NOSPEC)) != 0)
+    return REG_BADPAT;
+  if (!(cflags & REG_EXTENDED) && !(cflags & REG_NOSPEC))
     return REG_BADPAT;
 
   auto internal = make_unique<regex::RegexInternal>();

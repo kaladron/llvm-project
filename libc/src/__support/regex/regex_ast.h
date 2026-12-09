@@ -83,6 +83,11 @@ enum class ExprKind : uint8_t {
   Repeat,
 };
 
+/// Returns true iff kind matches a single byte (Literal or ByteSet).
+constexpr bool is_char_matcher(ExprKind kind) {
+  return kind == ExprKind::Literal || kind == ExprKind::ByteSet;
+}
+
 /// A node in the Regular Expression Abstract Syntax Tree.
 ///
 /// Expressions are represented as a hash-consed DAG to enable efficient
@@ -98,6 +103,16 @@ struct Expr {
     uint16_t min;
     uint16_t max;
   };
+  /// One or two literal byte values matched by ExprKind::Literal (lo <= hi).
+  /// Single-byte literals store lo == hi; case-folded ASCII letters store both
+  /// cases without allocating a 32-byte ByteSet.
+  struct LiteralBytes {
+    uint8_t lo;
+    uint8_t hi;
+  };
+  static_assert(sizeof(Binary) == sizeof(uint64_t));
+  static_assert(sizeof(RepeatBounds) == sizeof(uint64_t));
+  static_assert(sizeof(LiteralBytes) == sizeof(uint16_t));
 
   /// The type of this expression node.
   ExprKind kind = ExprKind::EmptySet;
@@ -122,8 +137,8 @@ struct Expr {
     uint32_t byte_set_id;
     /// Bitmask of AnchorKind flags for Anchor nodes.
     uint8_t anchor_mask;
-    /// The character for Literal nodes.
-    char ch;
+    /// One or two matched byte values for Literal nodes (lo <= hi).
+    LiteralBytes lit;
   };
 
   /// Default constructor creates an EmptySet node.
@@ -140,10 +155,11 @@ private:
     return out;
   }
 
-  /// Create a leaf node with a specific nullability mask (and optional char).
-  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, char c = '\0')
+  /// Create a leaf node with a specific nullability mask (and optional bytes).
+  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, uint8_t lo = 0,
+                 uint8_t hi = 0)
       : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS),
-        can_coalesce(coalesce), ch(c) {}
+        can_coalesce(coalesce), lit{lo, hi} {}
   /// Create an Anchor node.
   constexpr Expr(uint8_t mask)
       : kind(ExprKind::Anchor),
@@ -176,8 +192,12 @@ public:
   static constexpr Expr make_empty_str() {
     return Expr(ExprKind::EmptyStr, NULLABLE_ALWAYS, true);
   }
-  static constexpr Expr make_literal(char c) {
-    return Expr(ExprKind::Literal, NULLABLE_NEVER, false, c);
+  static constexpr Expr make_literal(uint8_t c) {
+    return Expr(ExprKind::Literal, NULLABLE_NEVER, false, c, c);
+  }
+  static constexpr Expr make_case_literal(uint8_t c1, uint8_t c2) {
+    return Expr(ExprKind::Literal, NULLABLE_NEVER, false, c1 < c2 ? c1 : c2,
+                c1 < c2 ? c2 : c1);
   }
   static constexpr Expr make_anchor(uint8_t mask) { return Expr(mask); }
   static constexpr Expr make_byte_set(uint32_t bs_id) { return Expr(bs_id); }
@@ -207,7 +227,7 @@ public:
     case ExprKind::EmptyStr:
       return true;
     case ExprKind::Literal:
-      return ch == other.ch;
+      return lit.lo == other.lit.lo && lit.hi == other.lit.hi;
     case ExprKind::Anchor:
       return anchor_mask == other.anchor_mask;
     case ExprKind::ByteSet:

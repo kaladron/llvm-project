@@ -302,10 +302,9 @@ TEST(LlvmLibcRegexTest, UnimplementedSyntaxAndFlags) {
   // Missing REG_EXTENDED (BRE mode) and unsupported cflags return REG_BADPAT.
   EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", 0), REG_BADPAT);
   LIBC_NAMESPACE::regfree(&preg);
-  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", REG_EXTENDED | REG_ICASE),
-            REG_BADPAT);
-  LIBC_NAMESPACE::regfree(&preg);
-  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", ~(REG_NOSUB | REG_NEWLINE)),
+  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a",
+                                    ~(REG_EXTENDED | REG_ICASE | REG_NOSUB |
+                                      REG_NEWLINE | REG_NOSPEC)),
             REG_BADPAT);
   LIBC_NAMESPACE::regfree(&preg);
 

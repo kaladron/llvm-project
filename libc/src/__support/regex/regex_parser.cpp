@@ -34,6 +34,15 @@ namespace regex {
 
 namespace {
 
+// Emits a Literal node for byte c, folding ASCII letters into a 2-byte
+// Literal without allocating a ByteSet when REG_ICASE is active.
+ErrorOr<ExprId> emit_char_lit(uint8_t c, int cflags, ExprPool &pool) {
+  if ((cflags & REG_ICASE) && internal::isalpha(static_cast<char>(c)))
+    return pool.make_case_lit(static_cast<uint8_t>(c | 0x20u),
+                              static_cast<uint8_t>(c & ~0x20u));
+  return pool.make_lit(c);
+}
+
 // Returns true for backslash escape sequences that represent backreferences or
 // boundary assertions rather than escaped literal characters.
 constexpr bool is_unimplemented_ere_escape(char c) {
@@ -109,6 +118,16 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
   while (!rem.empty()) {
     if (rem.starts_with(']') && !first) {
       rem.remove_prefix(1);
+      if (cflags & REG_ICASE) {
+        for (uint8_t lc = static_cast<uint8_t>('a');
+             lc <= static_cast<uint8_t>('z'); ++lc) {
+          const uint8_t uc = static_cast<uint8_t>(lc - ('a' - 'A'));
+          if (bs.test(lc) || bs.test(uc)) {
+            bs.set(lc);
+            bs.set(uc);
+          }
+        }
+      }
       if (negate) {
         bs.flip();
         if (cflags & REG_NEWLINE)
@@ -284,7 +303,7 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
     default:
       if (is_unimplemented_ere_escape(c))
         return Error(REG_BADPAT);
-      atom = pool.make_lit(c);
+      atom = emit_char_lit(static_cast<uint8_t>(c), cflags, pool);
       break;
     }
     break;
@@ -318,7 +337,7 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
   case '{':
     if (!rem.empty() && internal::isdigit(rem.front()))
       return Error(REG_BADRPT);
-    atom = pool.make_lit('{');
+    atom = emit_char_lit(static_cast<uint8_t>('{'), cflags, pool);
     break;
   case '[':
     atom = parse_bracket_expr(rem, cflags, pool);
@@ -340,10 +359,10 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
   case ')':
     // At depth 0, unmatched ')' is treated as a literal character per
     // POSIX.1-2024 9.4.3.  At depth > 0, parse_concat stops before ')'.
-    atom = pool.make_lit(')');
+    atom = emit_char_lit(static_cast<uint8_t>(')'), cflags, pool);
     break;
   default:
-    atom = pool.make_lit(c);
+    atom = emit_char_lit(static_cast<uint8_t>(c), cflags, pool);
     break;
   }
 
@@ -499,6 +518,27 @@ ErrorOr<ExprId> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
 // subexpressions.
 ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags, ExprPool &pool,
                           size_t *out_re_nsub) {
+  if (cflags & REG_NOSPEC) {
+    if (out_re_nsub != nullptr)
+      *out_re_nsub = 0;
+    ErrorOr<ExprId> acc = pool.empty_str();
+    if (!acc.has_value())
+      return acc;
+    // Fold literal bytes right-to-left without metacharacter or backslash
+    // interpretation so make_concat builds a right-associated chain in O(1)
+    // per byte.
+    for (size_t i = pattern.size(); i > 0; --i) {
+      ErrorOr<ExprId> ch =
+          emit_char_lit(static_cast<uint8_t>(pattern[i - 1]), cflags, pool);
+      if (!ch.has_value())
+        return ch;
+      acc = pool.make_concat(*ch, *acc);
+      if (!acc.has_value())
+        return acc;
+    }
+    return acc;
+  }
+
   cpp::string_view rem = pattern;
   size_t re_nsub = 0;
   ParsedAtomStack stack;

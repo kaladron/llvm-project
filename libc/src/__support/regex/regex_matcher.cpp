@@ -200,11 +200,9 @@ using RevStack = FrameStack<RevFrame, 4>;
 // Computes D_c(root) iteratively in post-order.  stack is passed in so callers
 // looping over input bytes can reuse one heap buffer across steps instead of
 // reallocating on every byte.
-// TODO: Two costs are left for follow-up changes.  Long runs of optional terms
-// such as "a?a?a?...b" intern O(N^2) nodes, and a sub-expression that can be
-// reached along several paths is stepped once per path instead of once per
-// call.
-ErrorOr<ExprId> derivative_impl(ExprId root, char c, ExprPool &pool,
+// TODO: A sub-expression that can be reached along several paths is still
+// stepped once per path instead of once per call.
+ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
                                 uint8_t ctx_before, DerivStack &stack) {
   if (!pool.is_valid_input(root))
     return Error(REG_BADPAT);
@@ -229,12 +227,11 @@ ErrorOr<ExprId> derivative_impl(ExprId root, char c, ExprPool &pool,
         res = EMPTY_SET_ID;
         break;
       case ExprKind::Literal:
-        res = (c == e.ch) ? EMPTY_STR_ID : EMPTY_SET_ID;
+        res = (c == e.lit.lo || c == e.lit.hi) ? EMPTY_STR_ID : EMPTY_SET_ID;
         break;
       case ExprKind::ByteSet:
-        res = pool.get_byte_set(e.byte_set_id).test(static_cast<uint8_t>(c))
-                  ? EMPTY_STR_ID
-                  : EMPTY_SET_ID;
+        res = pool.get_byte_set(e.byte_set_id).test(c) ? EMPTY_STR_ID
+                                                       : EMPTY_SET_ID;
         break;
       case ExprKind::Concat:
       case ExprKind::Alt:
@@ -410,8 +407,8 @@ FirstMatchEnd find_first_match_end(const MatchCtx &mc, ExprId pattern) {
   // constructing a prefix wildcard node).
   ExprId state = pattern;
   for (size_t pos = 0; pos < mc.input.size(); ++pos) {
-    ErrorOr<ExprId> d =
-        derivative_impl(state, mc.input[pos], mc.pool, ctx, mc.stack);
+    ErrorOr<ExprId> d = derivative_impl(
+        state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
     if (!d.has_value()) {
       LIBC_ASSERT(d.error() == REG_ESPACE);
       out.status = MatchResult::OutOfMemory;
@@ -446,8 +443,8 @@ ErrorOr<size_t> find_match_horizon(const MatchCtx &mc, ExprId state,
   for (size_t pos = first_end; pos < mc.input.size(); ++pos) {
     if (state == EMPTY_SET_ID || state == EMPTY_STR_ID)
       break;
-    ErrorOr<ExprId> d =
-        derivative_impl(state, mc.input[pos], mc.pool, ctx, mc.stack);
+    ErrorOr<ExprId> d = derivative_impl(
+        state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
     if (!d.has_value()) {
       LIBC_ASSERT(d.error() == REG_ESPACE);
       return Error(d.error());
@@ -480,7 +477,8 @@ ErrorOr<size_t> find_leftmost_start(const MatchCtx &mc, ExprId reversed_pattern,
   for (size_t pos = horizon; pos > 0; --pos) {
     const size_t prev = pos - 1;
     ErrorOr<ExprId> d =
-        derivative_impl(rev_state, mc.input[prev], mc.pool, rctx, mc.stack);
+        derivative_impl(rev_state, static_cast<uint8_t>(mc.input[prev]),
+                        mc.pool, rctx, mc.stack);
     if (!d.has_value()) {
       LIBC_ASSERT(d.error() == REG_ESPACE);
       return Error(d.error());
@@ -534,8 +532,8 @@ ErrorOr<size_t> find_longest_end(const MatchCtx &mc, ExprId pattern,
     }
     if (fwd_state == EMPTY_STR_ID)
       break;
-    ErrorOr<ExprId> d =
-        derivative_impl(fwd_state, mc.input[pos], mc.pool, ctx, mc.stack);
+    ErrorOr<ExprId> d = derivative_impl(
+        fwd_state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
     if (!d.has_value()) {
       LIBC_ASSERT(d.error() == REG_ESPACE);
       return Error(d.error());
@@ -556,7 +554,7 @@ ErrorOr<size_t> find_longest_end(const MatchCtx &mc, ExprId pattern,
 
 } // namespace
 
-ErrorOr<ExprId> derivative(ExprId id, char c, ExprPool &pool,
+ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
                            uint8_t ctx_before) {
   DerivStack stack;
   return derivative_impl(id, c, pool, ctx_before, stack);
