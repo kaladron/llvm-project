@@ -44,8 +44,7 @@ struct PosixClassEntry {
   }
 };
 
-template <typename Pred>
-LIBC_INLINE constexpr ByteSet make_class_set(Pred pred) {
+template <typename Pred> consteval ByteSet make_class_set(Pred pred) {
   ByteSet bs;
   for (size_t c = 0; c < 256; ++c)
     if (pred(static_cast<char>(c)))

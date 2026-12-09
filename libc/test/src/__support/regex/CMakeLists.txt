@@ -17,6 +17,8 @@ add_libc_test(
     libc.src.__support.error_or
     libc.src.__support.macros.config
     libc.src.__support.regex.regex_expr_pool
+  CXX_STANDARD
+    20
 )
 
 add_libc_test(
@@ -37,6 +39,8 @@ add_libc_test(
     libc.src.__support.regex.regex_internal
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_parser
+  CXX_STANDARD
+    20
 )
 
 add_libc_test(
@@ -61,6 +65,8 @@ add_libc_test(
     libc.src.__support.regex.regex_expr_pool
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_parser
+  CXX_STANDARD
+    20
 )
 
 add_libc_test(
@@ -84,4 +90,6 @@ add_libc_test(
     libc.src.__support.regex.regex_expr_pool
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_parser
+  CXX_STANDARD
+    20
 )

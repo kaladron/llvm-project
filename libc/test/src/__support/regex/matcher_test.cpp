@@ -25,6 +25,7 @@ using LIBC_NAMESPACE::ErrorOr;
 using LIBC_NAMESPACE::cpp::string_view;
 using LIBC_NAMESPACE::regex::ANCHOR_BOL;
 using LIBC_NAMESPACE::regex::ANCHOR_EOL;
+using LIBC_NAMESPACE::regex::ANCHOR_NONE;
 using LIBC_NAMESPACE::regex::derivative;
 using LIBC_NAMESPACE::regex::EMPTY_SET_ID;
 using LIBC_NAMESPACE::regex::EMPTY_STR_ID;
@@ -33,7 +34,6 @@ using LIBC_NAMESPACE::regex::ExprPool;
 using LIBC_NAMESPACE::regex::INVALID_EXPR_ID;
 using LIBC_NAMESPACE::regex::match;
 using LIBC_NAMESPACE::regex::MatchResult;
-using LIBC_NAMESPACE::regex::nullable;
 using LIBC_NAMESPACE::regex::parse_ere;
 using LIBC_NAMESPACE::regex::RegexInternal;
 
@@ -804,7 +804,7 @@ TEST(LlvmLibcRegexMatcherTest, AnchorNullabilityMaskAndInvalidIds) {
     EXPECT_EQ(bad_d1.error(), REG_BADPAT);
   }
 
-  // Deep 9,996-anchor chain evaluates nullable() in O(1) via the 4-bit mask
+  // Deep 9,996-anchor chain evaluates is_nullable() in O(1) via the 4-bit mask
   // with zero call-stack recursion.
   ExprPool pool;
   auto bol = pool.make_anchor(ANCHOR_BOL);
@@ -815,8 +815,8 @@ TEST(LlvmLibcRegexMatcherTest, AnchorNullabilityMaskAndInvalidIds) {
     ASSERT_TRUE(next.has_value()) << "iteration " << i;
     chain = *next;
   }
-  EXPECT_FALSE(nullable(chain, 0, pool));
-  EXPECT_TRUE(nullable(chain, ANCHOR_BOL, pool));
-  EXPECT_FALSE(nullable(chain, ANCHOR_EOL, pool));
-  EXPECT_TRUE(nullable(chain, ANCHOR_BOL | ANCHOR_EOL, pool));
+  EXPECT_FALSE(pool.is_nullable(chain, ANCHOR_NONE));
+  EXPECT_TRUE(pool.is_nullable(chain, ANCHOR_BOL));
+  EXPECT_FALSE(pool.is_nullable(chain, ANCHOR_EOL));
+  EXPECT_TRUE(pool.is_nullable(chain, ANCHOR_BOL | ANCHOR_EOL));
 }

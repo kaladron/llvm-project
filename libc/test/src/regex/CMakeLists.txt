@@ -10,6 +10,8 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
     DEPENDS
       libc.hdr.regex_macros
       libc.src.regex.regerror
+    CXX_STANDARD
+      20
   )
 
   add_libc_test(
@@ -25,6 +27,8 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
       libc.src.regex.regcomp
       libc.src.regex.regexec
       libc.src.regex.regfree
+    CXX_STANDARD
+      20
   )
 
   add_libc_test(
@@ -41,6 +45,8 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
       libc.src.regex.regcomp
       libc.src.regex.regexec
       libc.src.regex.regfree
+    CXX_STANDARD
+      20
   )
 
   add_libc_test(
@@ -56,6 +62,8 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
       libc.src.__support.macros.attributes
       libc.src.regex.regcomp
       libc.src.regex.regfree
+    CXX_STANDARD
+      20
   )
 
   add_libc_test(
@@ -74,5 +82,7 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
       libc.src.regex.regcomp
       libc.src.regex.regexec
       libc.src.regex.regfree
+    CXX_STANDARD
+      20
   )
 endif()

@@ -39,19 +39,13 @@ struct MatchSpan {
   size_t end = 0;
 };
 
-/// Evaluates whether id can match the empty string at a fencepost with the
-/// given active AnchorKind bitmask in O(1) via the precomputed 4-bit mask.
-LIBC_INLINE bool nullable(ExprId id, uint8_t anchor_ctx, const ExprPool &pool) {
-  return ((pool.get(id).nullable_mask >> (anchor_ctx & ALL_ANCHORS_MASK)) &
-          1u) != 0;
-}
-
 /// Computes the Brzozowski derivative D_c(id) with respect to character c
-/// when stepping across c from a fencepost with active anchor mask ctx_before.
+/// when stepping across c from a boundary position with active anchor mask
+/// ctx_before.
 ///
 /// Formally, D_c(L) = { w | c . w in L }.
 ErrorOr<ExprId> derivative(ExprId id, char c, ExprPool &pool,
-                           uint8_t ctx_before = 0);
+                           uint8_t ctx_before = ANCHOR_NONE);
 
 /// Returns an expression that matches the reverse of every string id matches,
 /// with ANCHOR_BOL and ANCHOR_EOL swapped.  The new nodes are interned in

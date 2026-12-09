@@ -40,6 +40,14 @@ public:
   regex::Expr get(regex::ExprId id) const { return pool.get(id); }
 
   regex::ExprId lit(char c) { return unwrap(pool.make_lit(c)); }
+  regex::ExprId anchor(uint8_t mask) { return unwrap(pool.make_anchor(mask)); }
+  regex::ExprId byte_set(const regex::ByteSet &bs) {
+    return unwrap(pool.make_byte_set(bs));
+  }
+  bool is_nullable(regex::ExprId id,
+                   uint8_t anchor_ctx = regex::ANCHOR_NONE) const {
+    return pool.is_nullable(id, anchor_ctx);
+  }
   regex::ExprId star(regex::ExprId body) {
     return unwrap(pool.make_star(body));
   }
@@ -82,8 +90,9 @@ public:
       const bool is_alt = (we.kind == regex::ExprKind::Alt);
       const regex::ExprId head = is_alt ? we.bin.left : walk;
       EXPECT_NE(pool.get(head).kind, regex::ExprKind::Alt);
-      if (prev != regex::INVALID_EXPR_ID)
+      if (prev != regex::INVALID_EXPR_ID) {
         EXPECT_LT(prev, head);
+      }
       prev = head;
       ++count;
       walk = is_alt ? we.bin.right : regex::EMPTY_SET_ID;

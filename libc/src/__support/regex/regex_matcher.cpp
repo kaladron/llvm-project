@@ -34,10 +34,11 @@ namespace regex {
 
 namespace {
 
-// Computes the active AnchorKind bitmask at fencepost position pos in input.
-uint8_t ctx_at(cpp::string_view input, size_t pos, int cflags, int eflags) {
+// Computes the active AnchorKind bitmask at boundary position pos in input.
+constexpr uint8_t ctx_at(cpp::string_view input, size_t pos, int cflags,
+                         int eflags) {
   LIBC_ASSERT(pos <= input.size());
-  uint8_t ctx = 0;
+  uint8_t ctx = ANCHOR_NONE;
   if ((pos == 0 && !(eflags & REG_NOTBOL)) ||
       (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n'))
     ctx |= ANCHOR_BOL;
@@ -55,7 +56,8 @@ constexpr uint8_t swap_anchors(uint8_t mask) {
 
 // Computes the active AnchorKind bitmask at pos as a backward scan sees it:
 // ctx_at() with ANCHOR_BOL and ANCHOR_EOL swapped.  pos is a forward offset.
-uint8_t rev_ctx_at(cpp::string_view input, size_t pos, int cflags, int eflags) {
+constexpr uint8_t rev_ctx_at(cpp::string_view input, size_t pos, int cflags,
+                             int eflags) {
   return swap_anchors(ctx_at(input, pos, cflags, eflags));
 }
 
@@ -274,11 +276,12 @@ ErrorOr<ExprId> derivative_impl(ExprId root, char c, ExprPool &pool,
         switch (pe.kind) {
         case ExprKind::Concat: {
           // Product Rule:
-          // D_c(L . R) = (D_c(L) . R) | (nullable(L, ctx_before) ? D_c(R) : Ø)
+          // D_c(L . R) = (D_c(L) . R) | (is_nullable(L, ctx_before) ? D_c(R) :
+          // Ø)
           ErrorOr<ExprId> lhs = pool.make_concat(res, pe.bin.right);
           if (!lhs.has_value())
             return lhs;
-          if (nullable(pe.bin.left, ctx_before, pool)) {
+          if (pool.is_nullable(pe.bin.left, ctx_before)) {
             LIBC_ASSERT(*lhs != INVALID_EXPR_ID);
             frame.d_left = *lhs;
             cur = pe.bin.right;
@@ -304,14 +307,14 @@ ErrorOr<ExprId> derivative_impl(ExprId root, char c, ExprPool &pool,
         }
         case ExprKind::Repeat: {
           // Bounded Repetition Rule:
-          // D_c(R{m,n}) = D_c(R) . R{nullable(R, ctx_before) ? 0 : max(0,m-1),
-          //                          n-1}.
+          // D_c(R{m,n}) = D_c(R) . R{is_nullable(R, ctx_before) ? 0 :
+          //                          max(0,m-1), n-1}.
           // When R is nullable at ctx_before (e.g. via '^'), up to m - 1
           // leading copies may match empty before the copy consuming c.
           LIBC_ASSERT(pe.rep.max >= 1 && pe.rep.min <= pe.rep.max);
           if (res != EMPTY_SET_ID) {
             uint16_t next_min =
-                (pe.rep.min > 1 && !nullable(pe.rep.body, ctx_before, pool))
+                (pe.rep.min > 1 && !pool.is_nullable(pe.rep.body, ctx_before))
                     ? static_cast<uint16_t>(pe.rep.min - 1)
                     : static_cast<uint16_t>(0);
             uint16_t next_max = (pe.rep.max == REPEAT_INF)
@@ -395,7 +398,7 @@ FirstMatchEnd find_first_match_end(const MatchCtx &mc, ExprId pattern) {
   if (!mc.pool.is_valid_input(pattern) || pattern == EMPTY_SET_ID)
     return out;
   uint8_t ctx = ctx_at(mc.input, 0, mc.cflags, mc.eflags);
-  if (nullable(pattern, ctx, mc.pool)) {
+  if (mc.pool.is_nullable(pattern, ctx)) {
     out.status = MatchResult::Match;
     out.end_ctx = ctx;
     return out;
@@ -403,8 +406,8 @@ FirstMatchEnd find_first_match_end(const MatchCtx &mc, ExprId pattern) {
 
   // Unanchored substring search: at each byte, step active partial matches via
   // derivative_impl() and union with pattern so a new match can begin at the
-  // next fencepost (equivalent to matching .* . pattern without constructing a
-  // prefix wildcard node).
+  // next boundary position (equivalent to matching .* . pattern without
+  // constructing a prefix wildcard node).
   ExprId state = pattern;
   for (size_t pos = 0; pos < mc.input.size(); ++pos) {
     ErrorOr<ExprId> d =
@@ -415,7 +418,7 @@ FirstMatchEnd find_first_match_end(const MatchCtx &mc, ExprId pattern) {
       return out;
     }
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
-    if (nullable(*d, ctx, mc.pool) || nullable(pattern, ctx, mc.pool)) {
+    if (mc.pool.is_nullable(*d, ctx) || mc.pool.is_nullable(pattern, ctx)) {
       out.status = MatchResult::Match;
       out.end_pos = pos + 1;
       out.active_state = *d;
@@ -451,7 +454,7 @@ ErrorOr<size_t> find_match_horizon(const MatchCtx &mc, ExprId state,
     }
     state = *d;
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
-    if (nullable(state, ctx, mc.pool))
+    if (mc.pool.is_nullable(state, ctx))
       horizon = pos + 1;
   }
   return horizon;
@@ -494,7 +497,7 @@ ErrorOr<size_t> find_leftmost_start(const MatchCtx &mc, ExprId reversed_pattern,
       }
       rev_state = *next;
     } else {
-      if (nullable(*d, rctx, mc.pool))
+      if (mc.pool.is_nullable(*d, rctx))
         start = prev;
       rev_state = *d;
       if (rev_state == EMPTY_SET_ID || rev_state == EMPTY_STR_ID)
@@ -505,9 +508,9 @@ ErrorOr<size_t> find_leftmost_start(const MatchCtx &mc, ExprId reversed_pattern,
   // there is empty.
   LIBC_ASSERT(start < first_end ||
               (horizon == first_end &&
-               nullable(reversed_pattern,
-                        rev_ctx_at(mc.input, first_end, mc.cflags, mc.eflags),
-                        mc.pool)));
+               mc.pool.is_nullable(
+                   reversed_pattern,
+                   rev_ctx_at(mc.input, first_end, mc.cflags, mc.eflags))));
   return start;
 }
 
@@ -541,13 +544,13 @@ ErrorOr<size_t> find_longest_end(const MatchCtx &mc, ExprId pattern,
     if (fwd_state == EMPTY_SET_ID)
       break;
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
-    if (nullable(fwd_state, ctx, mc.pool))
+    if (mc.pool.is_nullable(fwd_state, ctx))
       end = pos + 1;
   }
   // If no later end was found, the match that starts at start is empty.
   LIBC_ASSERT(end > start ||
-              nullable(pattern, ctx_at(mc.input, start, mc.cflags, mc.eflags),
-                       mc.pool));
+              mc.pool.is_nullable(
+                  pattern, ctx_at(mc.input, start, mc.cflags, mc.eflags)));
   return end;
 }
 

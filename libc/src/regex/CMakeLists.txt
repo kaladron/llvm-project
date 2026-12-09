@@ -7,6 +7,7 @@ add_entrypoint_object(
   DEPENDS
     libc.hdr.regex_macros
     libc.hdr.types.regex_t
+    libc.hdr.types.size_t
     libc.src.__support.checked_ptr
     libc.src.__support.CPP.string_view
     libc.src.__support.error_or
@@ -15,6 +16,8 @@ add_entrypoint_object(
     libc.src.__support.regex.regex_internal
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_parser
+  CXX_STANDARD
+    20
 )
 
 add_entrypoint_object(
@@ -36,6 +39,8 @@ add_entrypoint_object(
     libc.src.__support.macros.null_check
     libc.src.__support.regex.regex_internal
     libc.src.__support.regex.regex_matcher
+  CXX_STANDARD
+    20
 )
 
 add_entrypoint_object(
@@ -51,6 +56,8 @@ add_entrypoint_object(
     libc.src.__support.CPP.string_view
     libc.src.__support.macros.null_check
     libc.src.string.memory_utils.inline_memcpy
+  CXX_STANDARD
+    20
 )
 
 add_entrypoint_object(
@@ -64,4 +71,6 @@ add_entrypoint_object(
     libc.src.__support.CPP.new
     libc.src.__support.macros.null_check
     libc.src.__support.regex.regex_internal
+  CXX_STANDARD
+    20
 )

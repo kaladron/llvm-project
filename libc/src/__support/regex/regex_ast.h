@@ -47,6 +47,7 @@ using ByteSet = cpp::bitset<BYTE_SET_BITS>;
 
 /// Bitmask flags identifying zero-width boundary assertions.
 enum AnchorKind : uint8_t {
+  ANCHOR_NONE = 0,
   ANCHOR_BOL = 1 << 0,
   ANCHOR_EOL = 1 << 1,
 };
@@ -57,6 +58,7 @@ static_assert(ALL_ANCHORS_MASK == 0x3,
               "4-bit nullable_mask covers exactly 2 anchor bits");
 /// 4-bit nullability truth table masks across anchor_ctx values 0..3.
 inline constexpr uint8_t NULLABLE_NEVER = 0x0;
+inline constexpr uint8_t NULLABLE_NO_ANCHORS = 1u << ANCHOR_NONE;
 inline constexpr uint8_t NULLABLE_ALWAYS = 0xF;
 
 /// Enumeration of Regular Expression AST node types.
@@ -101,9 +103,9 @@ struct Expr {
   ExprKind kind = ExprKind::EmptySet;
   /// 4-bit truth table of empty-string nullability across anchor_ctx 0..3
   /// (bit c is 1 iff this node matches empty when active anchors == c).
-  uint8_t nullable_mask : 4;
+  uint8_t nullable_mask : 4 = NULLABLE_NEVER;
   /// Whether this expression or any child contains a Repeat node.
-  bool has_repeat : 1;
+  bool has_repeat : 1 = false;
   /// Saturated cumulative repetition multiplier for O(1) DAG expansion checks.
   uint16_t rep_expansion = 1;
   /// Precomputed 32-bit structural hash for O(1) lookup and rehashing.
@@ -125,7 +127,7 @@ struct Expr {
 
   /// Default constructor creates an EmptySet node.
   /// Public to allow array allocation in ExprPool::Block.
-  constexpr Expr() : nullable_mask(NULLABLE_NEVER), has_repeat(false) {}
+  constexpr Expr() = default;
 
 private:
   /// Computes the 4-bit nullability truth table for an Anchor bitmask.
@@ -139,15 +141,15 @@ private:
 
   /// Create a leaf node with a specific nullability mask (and optional char).
   constexpr Expr(ExprKind k, uint8_t null_mask, char c = '\0')
-      : kind(k), nullable_mask(null_mask), has_repeat(false), ch(c) {}
+      : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS), ch(c) {}
   /// Create an Anchor node.
   constexpr Expr(uint8_t mask)
-      : kind(ExprKind::Anchor), nullable_mask(anchor_nullable_mask(mask)),
-        has_repeat(false), anchor_mask(mask) {}
+      : kind(ExprKind::Anchor),
+        nullable_mask(anchor_nullable_mask(mask) & NULLABLE_ALWAYS),
+        anchor_mask(mask) {}
   /// Create a ByteSet node.
   constexpr Expr(uint32_t bs_id)
-      : kind(ExprKind::ByteSet), nullable_mask(NULLABLE_NEVER),
-        has_repeat(false), byte_set_id(bs_id) {}
+      : kind(ExprKind::ByteSet), byte_set_id(bs_id) {}
   /// Create a Star node.
   constexpr Expr(ExprId b, bool repeats, uint16_t exp)
       : kind(ExprKind::Star), nullable_mask(NULLABLE_ALWAYS),
@@ -156,13 +158,14 @@ private:
   constexpr Expr(ExprId b, uint16_t min_rep, uint16_t max_rep,
                  uint8_t body_null_mask, uint16_t exp)
       : kind(ExprKind::Repeat),
-        nullable_mask((min_rep == 0) ? NULLABLE_ALWAYS : body_null_mask),
+        nullable_mask(((min_rep == 0) ? NULLABLE_ALWAYS : body_null_mask) &
+                      NULLABLE_ALWAYS),
         has_repeat(true), rep_expansion(exp), rep{b, min_rep, max_rep} {}
   /// Create a binary node (Concat or Alt).
   constexpr Expr(ExprKind k, uint8_t null_mask, bool repeats, uint16_t exp,
                  ExprId l, ExprId r)
-      : kind(k), nullable_mask(null_mask), has_repeat(repeats),
-        rep_expansion(exp), bin{l, r} {}
+      : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS),
+        has_repeat(repeats), rep_expansion(exp), bin{l, r} {}
 
 public:
   static constexpr Expr make_empty_set() {
@@ -176,29 +179,25 @@ public:
   }
   static constexpr Expr make_anchor(uint8_t mask) { return Expr(mask); }
   static constexpr Expr make_byte_set(uint32_t bs_id) { return Expr(bs_id); }
-  static constexpr Expr make_star(ExprId b, bool repeats = false,
-                                  uint16_t exp = 1) {
+  static constexpr Expr make_star(ExprId b, bool repeats, uint16_t exp) {
     return Expr(b, repeats, exp);
   }
   static constexpr Expr make_repeat(ExprId b, uint16_t min_rep,
-                                    uint16_t max_rep,
-                                    uint8_t body_null_mask = NULLABLE_NEVER,
-                                    uint16_t exp = 1) {
+                                    uint16_t max_rep, uint8_t body_null_mask,
+                                    uint16_t exp) {
     return Expr(b, min_rep, max_rep, body_null_mask, exp);
   }
-  static constexpr Expr make_concat(ExprId l, ExprId r,
-                                    uint8_t null_mask = NULLABLE_NEVER,
-                                    bool repeats = false, uint16_t exp = 1) {
+  static constexpr Expr make_concat(ExprId l, ExprId r, uint8_t null_mask,
+                                    bool repeats, uint16_t exp) {
     return Expr(ExprKind::Concat, null_mask, repeats, exp, l, r);
   }
-  static constexpr Expr make_alt(ExprId l, ExprId r,
-                                 uint8_t null_mask = NULLABLE_NEVER,
-                                 bool repeats = false, uint16_t exp = 1) {
+  static constexpr Expr make_alt(ExprId l, ExprId r, uint8_t null_mask,
+                                 bool repeats, uint16_t exp) {
     return Expr(ExprKind::Alt, null_mask, repeats, exp, l, r);
   }
 
   /// Equivalence check for hash-consing.
-  bool operator==(const Expr &other) const {
+  constexpr bool operator==(const Expr &other) const {
     if (kind != other.kind)
       return false;
     switch (kind) {

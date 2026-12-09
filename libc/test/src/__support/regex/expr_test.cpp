@@ -19,6 +19,7 @@
 
 using LIBC_NAMESPACE::regex::ANCHOR_BOL;
 using LIBC_NAMESPACE::regex::ANCHOR_EOL;
+using LIBC_NAMESPACE::regex::ANCHOR_NONE;
 using LIBC_NAMESPACE::regex::ByteSet;
 using LIBC_NAMESPACE::regex::EMPTY_SET_ID;
 using LIBC_NAMESPACE::regex::EMPTY_STR_ID;
@@ -27,324 +28,293 @@ using LIBC_NAMESPACE::regex::ExprId;
 using LIBC_NAMESPACE::regex::ExprKind;
 using LIBC_NAMESPACE::regex::ExprPool;
 using LIBC_NAMESPACE::regex::INVALID_EXPR_ID;
+using LIBC_NAMESPACE::regex::NULLABLE_NEVER;
 using LIBC_NAMESPACE::regex::REPEAT_INF;
 using LIBC_NAMESPACE::testing::ExprBuilder;
 
 TEST(LlvmLibcRegexExprTest, Interning) {
-  ExprPool pool;
+  ExprBuilder b;
   EXPECT_EQ(sizeof(Expr), size_t(16));
-  EXPECT_EQ(pool.allocated_bytes(), size_t(0));
-  auto lit_a = pool.make_lit('a');
-  ASSERT_TRUE(lit_a.has_value());
-  auto lit_a_2 = pool.make_lit('a');
-  ASSERT_TRUE(lit_a_2.has_value());
+  EXPECT_EQ(b.raw().allocated_bytes(), size_t(0));
+  const ExprId lit_a = b.lit('a');
   // Hash-consing: same literal should return the same ExprId.
-  EXPECT_EQ(*lit_a, *lit_a_2);
+  EXPECT_EQ(lit_a, b.lit('a'));
+  EXPECT_NE(lit_a, b.lit('b'));
 
-  auto lit_b = pool.make_lit('b');
-  ASSERT_TRUE(lit_b.has_value());
-  EXPECT_NE(*lit_a, *lit_b);
-
-  auto bad_anchor = pool.make_anchor(0);
+  auto bad_anchor = b.raw().make_anchor(ANCHOR_NONE);
   ASSERT_FALSE(bad_anchor.has_value());
   EXPECT_EQ(bad_anchor.error(), REG_BADPAT);
 
-  auto bol_1 = pool.make_anchor(ANCHOR_BOL);
-  auto bol_2 = pool.make_anchor(ANCHOR_BOL);
-  auto eol = pool.make_anchor(ANCHOR_EOL);
-  ASSERT_TRUE(bol_1.has_value());
-  ASSERT_TRUE(bol_2.has_value());
-  ASSERT_TRUE(eol.has_value());
-  EXPECT_EQ(*bol_1, *bol_2);
-  EXPECT_NE(*bol_1, *eol);
-  EXPECT_FALSE(pool.is_nullable(*bol_1));
+  const ExprId bol = b.anchor(ANCHOR_BOL);
+  const ExprId eol = b.anchor(ANCHOR_EOL);
+  EXPECT_EQ(bol, b.anchor(ANCHOR_BOL));
+  EXPECT_NE(bol, eol);
+  EXPECT_FALSE(b.is_nullable(bol, ANCHOR_NONE));
+  EXPECT_TRUE(b.is_nullable(bol, ANCHOR_BOL));
 
-  auto empty_set_1 = pool.empty_set();
-  auto empty_set_2 = pool.empty_set();
-  ASSERT_TRUE(empty_set_1.has_value());
-  ASSERT_TRUE(empty_set_2.has_value());
-  EXPECT_EQ(*empty_set_1, *empty_set_2);
-  EXPECT_FALSE(pool.is_nullable(*empty_set_1));
+  const ExprId empty_set = ExprBuilder::unwrap(b.raw().empty_set());
+  EXPECT_EQ(empty_set, ExprBuilder::unwrap(b.raw().empty_set()));
+  EXPECT_FALSE(b.is_nullable(empty_set, ANCHOR_NONE));
 
-  auto empty_str_1 = pool.empty_str();
-  auto empty_str_2 = pool.empty_str();
-  ASSERT_TRUE(empty_str_1.has_value());
-  ASSERT_TRUE(empty_str_2.has_value());
-  EXPECT_EQ(*empty_str_1, *empty_str_2);
-  EXPECT_TRUE(pool.is_nullable(*empty_str_1));
-  EXPECT_LE(pool.allocated_bytes(), size_t(1024));
+  const ExprId empty_str = ExprBuilder::unwrap(b.raw().empty_str());
+  EXPECT_EQ(empty_str, ExprBuilder::unwrap(b.raw().empty_str()));
+  EXPECT_TRUE(b.is_nullable(empty_str, ANCHOR_NONE));
+  EXPECT_LE(b.raw().allocated_bytes(), size_t(1024));
 }
 
 TEST(LlvmLibcRegexExprTest, RecursiveInterning) {
-  ExprPool pool;
-  const ExprId lit_a = *pool.make_lit('a');
-  const ExprId lit_b = *pool.make_lit('b');
-  const ExprId lit_c = *pool.make_lit('c');
+  ExprBuilder b;
+  const ExprId lit_a = b.lit('a');
+  const ExprId lit_b = b.lit('b');
+  const ExprId lit_c = b.lit('c');
 
-  // Create (a · b) | c
-  const ExprId concat1 = *pool.make_concat(lit_a, lit_b);
-  const ExprId alt1 = *pool.make_alt(concat1, lit_c);
-
-  // Create (a · b) | c again
-  const ExprId concat2 = *pool.make_concat(lit_a, lit_b);
-  const ExprId alt2 = *pool.make_alt(concat2, lit_c);
+  // Create (a · b) | c twice and confirm hash-consing deduplicates both.
+  const ExprId concat1 = b.cat(lit_a, lit_b);
+  const ExprId alt1 = b.alt(concat1, lit_c);
+  const ExprId concat2 = b.cat(lit_a, lit_b);
+  const ExprId alt2 = b.alt(concat2, lit_c);
 
   EXPECT_EQ(alt1, alt2);
   EXPECT_EQ(concat1, concat2);
 }
 
 TEST(LlvmLibcRegexExprTest, ByteSetNormalizationAndDeduplication) {
-  ExprPool pool;
+  ExprBuilder b;
   // 0-bit and 1-bit ByteSets simplify to EmptySet and Literal without
   // allocating a ByteSet slot.
   ByteSet bs;
-  EXPECT_EQ(*pool.make_byte_set(bs), EMPTY_SET_ID);
+  EXPECT_EQ(b.byte_set(bs), EMPTY_SET_ID);
   bs.set(static_cast<uint8_t>('x'));
-  EXPECT_EQ(*pool.make_byte_set(bs), *pool.make_lit('x'));
-  EXPECT_EQ(pool.num_byte_sets(), size_t(0));
+  EXPECT_EQ(b.byte_set(bs), b.lit('x'));
+  EXPECT_EQ(b.raw().num_byte_sets(), size_t(0));
 
   // Multi-bit ByteSet allocates and deduplicates across identical sets.
   bs.set(static_cast<uint8_t>('a'));
-  const ExprId bs1 = *pool.make_byte_set(bs);
-  const ExprId bs2 = *pool.make_byte_set(bs);
+  const ExprId bs1 = b.byte_set(bs);
+  const ExprId bs2 = b.byte_set(bs);
   EXPECT_EQ(bs1, bs2);
-  EXPECT_EQ(pool.num_byte_sets(), size_t(1));
-  EXPECT_TRUE(pool.get_byte_set(0) == bs);
-  EXPECT_LE(pool.allocated_bytes(), size_t(1024));
+  EXPECT_EQ(b.raw().num_byte_sets(), size_t(1));
+  EXPECT_TRUE(b.raw().get_byte_set(0) == bs);
+  EXPECT_LE(b.raw().allocated_bytes(), size_t(1024));
 
   // Grow past INITIAL_BYTE_SETS_CAPACITY (4).
   for (uint8_t i = 0; i < 5; ++i) {
     ByteSet multi;
     multi.set(i);
     multi.set(static_cast<uint8_t>(i + 10));
-    ASSERT_TRUE(pool.make_byte_set(multi).has_value());
+    ASSERT_NE(b.byte_set(multi), INVALID_EXPR_ID);
   }
-  EXPECT_EQ(pool.num_byte_sets(), size_t(6));
+  EXPECT_EQ(b.raw().num_byte_sets(), size_t(6));
   EXPECT_TRUE(Expr::make_byte_set(0) == Expr::make_byte_set(0));
   EXPECT_FALSE(Expr::make_byte_set(0) == Expr::make_byte_set(1));
 }
 
 TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesConcat) {
-  ExprPool pool;
-  const ExprId lit_a = *pool.make_lit('a');
-  const ExprId lit_b = *pool.make_lit('b');
-  const ExprId empty_set = *pool.empty_set();
-  const ExprId empty_str = *pool.empty_str();
+  ExprBuilder b;
+  const ExprId lit_a = b.lit('a');
+  const ExprId lit_b = b.lit('b');
+  const ExprId lit_c = b.lit('c');
 
   // Invalid IDs return REG_BADPAT.
-  auto bad_left = pool.make_concat(INVALID_EXPR_ID, lit_a);
+  auto bad_left = b.raw().make_concat(INVALID_EXPR_ID, lit_a);
   ASSERT_FALSE(bad_left.has_value());
   EXPECT_EQ(bad_left.error(), REG_BADPAT);
-  auto bad_right = pool.make_concat(lit_a, INVALID_EXPR_ID);
+  auto bad_right = b.raw().make_concat(lit_a, INVALID_EXPR_ID);
   ASSERT_FALSE(bad_right.has_value());
   EXPECT_EQ(bad_right.error(), REG_BADPAT);
 
   // Identity shortcuts on a freshly constructed pool still initialize storage
   // so the returned ExprId is safely dereferenceable via get().
-  ExprPool fresh_concat;
-  auto fresh_concat_id = fresh_concat.make_concat(EMPTY_STR_ID, EMPTY_STR_ID);
-  ASSERT_TRUE(fresh_concat_id.has_value());
-  EXPECT_EQ(*fresh_concat_id, EMPTY_STR_ID);
-  EXPECT_EQ(fresh_concat.get(*fresh_concat_id).kind, ExprKind::EmptyStr);
+  ExprBuilder fresh_concat;
+  const ExprId fresh_concat_id = fresh_concat.cat(EMPTY_STR_ID, EMPTY_STR_ID);
+  EXPECT_EQ(fresh_concat_id, EMPTY_STR_ID);
+  EXPECT_EQ(fresh_concat.get(fresh_concat_id).kind, ExprKind::EmptyStr);
 
   // (Ø · R) or (R · Ø) => Ø
-  EXPECT_EQ(*pool.make_concat(empty_set, lit_a), empty_set);
-  EXPECT_EQ(*pool.make_concat(lit_a, empty_set), empty_set);
+  EXPECT_EQ(b.cat(EMPTY_SET_ID, lit_a), EMPTY_SET_ID);
+  EXPECT_EQ(b.cat(lit_a, EMPTY_SET_ID), EMPTY_SET_ID);
 
   // (ε · R) or (R · ε) => R
-  EXPECT_EQ(*pool.make_concat(empty_str, lit_a), lit_a);
-  EXPECT_EQ(*pool.make_concat(lit_a, empty_str), lit_a);
+  EXPECT_EQ(b.cat(EMPTY_STR_ID, lit_a), lit_a);
+  EXPECT_EQ(b.cat(lit_a, EMPTY_STR_ID), lit_a);
 
   // Right-associativity: (a · b) · c == a · (b · c).
-  const ExprId lit_c = *pool.make_lit('c');
-  const ExprId ab = *pool.make_concat(lit_a, lit_b);
-  const ExprId bc = *pool.make_concat(lit_b, lit_c);
-  EXPECT_EQ(*pool.make_concat(ab, lit_c), *pool.make_concat(lit_a, bc));
+  EXPECT_EQ(b.cat(b.cat(lit_a, lit_b), lit_c),
+            b.cat(lit_a, b.cat(lit_b, lit_c)));
 
   // Nullability of (L · R) requires both L and R to be nullable.
-  const ExprId opt_a = *pool.make_alt(lit_a, empty_str);
-  const ExprId opt_b = *pool.make_alt(lit_b, empty_str);
-  EXPECT_FALSE(pool.is_nullable(*pool.make_concat(lit_a, opt_b)));
-  EXPECT_FALSE(pool.is_nullable(*pool.make_concat(opt_a, lit_b)));
-  EXPECT_TRUE(pool.is_nullable(*pool.make_concat(opt_a, opt_b)));
+  const ExprId opt_a = b.alt(lit_a, EMPTY_STR_ID);
+  const ExprId opt_b = b.alt(lit_b, EMPTY_STR_ID);
+  EXPECT_FALSE(b.is_nullable(b.cat(lit_a, opt_b)));
+  EXPECT_FALSE(b.is_nullable(b.cat(opt_a, lit_b)));
+  EXPECT_TRUE(b.is_nullable(b.cat(opt_a, opt_b)));
 
   // Expr::operator== structural comparisons across kinds, literals, and binary
   // children.
   EXPECT_FALSE(Expr::make_empty_set() == Expr::make_literal('a'));
   EXPECT_FALSE(Expr::make_literal('a') == Expr::make_literal('b'));
-  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b) ==
-               Expr::make_concat(lit_a, opt_b));
-  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b) ==
-               Expr::make_concat(lit_b, lit_b));
+  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, 1) ==
+               Expr::make_concat(lit_a, opt_b, NULLABLE_NEVER, false, 1));
+  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, 1) ==
+               Expr::make_concat(lit_b, lit_b, NULLABLE_NEVER, false, 1));
 }
 
 TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesAltAndStar) {
-  ExprPool pool;
-  const ExprId lit_a = *pool.make_lit('a');
-  const ExprId lit_b = *pool.make_lit('b');
-  const ExprId lit_c = *pool.make_lit('c');
-  const ExprId empty_set = *pool.empty_set();
-  const ExprId empty_str = *pool.empty_str();
+  ExprBuilder b;
+  const ExprId lit_a = b.lit('a');
+  const ExprId lit_b = b.lit('b');
+  const ExprId lit_c = b.lit('c');
 
   // Invalid IDs return REG_BADPAT.
-  auto bad_left = pool.make_alt(INVALID_EXPR_ID, lit_a);
+  auto bad_left = b.raw().make_alt(INVALID_EXPR_ID, lit_a);
   ASSERT_FALSE(bad_left.has_value());
   EXPECT_EQ(bad_left.error(), REG_BADPAT);
-  auto bad_right = pool.make_alt(lit_a, INVALID_EXPR_ID);
+  auto bad_right = b.raw().make_alt(lit_a, INVALID_EXPR_ID);
   ASSERT_FALSE(bad_right.has_value());
   EXPECT_EQ(bad_right.error(), REG_BADPAT);
 
   // Identity and idempotency shortcuts on a freshly constructed pool still
   // initialize storage so the returned ExprId is safely dereferenceable.
-  ExprPool fresh_alt;
-  auto fresh_alt_id = fresh_alt.make_alt(EMPTY_STR_ID, EMPTY_SET_ID);
-  ASSERT_TRUE(fresh_alt_id.has_value());
-  EXPECT_EQ(*fresh_alt_id, EMPTY_STR_ID);
-  EXPECT_EQ(fresh_alt.get(*fresh_alt_id).kind, ExprKind::EmptyStr);
-
-  ExprPool fresh_alt_lhs;
-  auto fresh_alt_lhs_id = fresh_alt_lhs.make_alt(EMPTY_SET_ID, EMPTY_STR_ID);
-  ASSERT_TRUE(fresh_alt_lhs_id.has_value());
-  EXPECT_EQ(*fresh_alt_lhs_id, EMPTY_STR_ID);
-  EXPECT_EQ(fresh_alt_lhs.get(*fresh_alt_lhs_id).kind, ExprKind::EmptyStr);
-
-  ExprPool fresh_idem;
-  auto fresh_idem_id = fresh_idem.make_alt(EMPTY_STR_ID, EMPTY_STR_ID);
-  ASSERT_TRUE(fresh_idem_id.has_value());
-  EXPECT_EQ(*fresh_idem_id, EMPTY_STR_ID);
-  EXPECT_EQ(fresh_idem.get(*fresh_idem_id).kind, ExprKind::EmptyStr);
+  {
+    ExprBuilder fresh_alt;
+    EXPECT_EQ(fresh_alt.alt(EMPTY_STR_ID, EMPTY_SET_ID), EMPTY_STR_ID);
+    EXPECT_EQ(fresh_alt.get(EMPTY_STR_ID).kind, ExprKind::EmptyStr);
+  }
+  {
+    ExprBuilder fresh_alt_lhs;
+    EXPECT_EQ(fresh_alt_lhs.alt(EMPTY_SET_ID, EMPTY_STR_ID), EMPTY_STR_ID);
+    EXPECT_EQ(fresh_alt_lhs.get(EMPTY_STR_ID).kind, ExprKind::EmptyStr);
+  }
+  {
+    ExprBuilder fresh_idem;
+    EXPECT_EQ(fresh_idem.alt(EMPTY_STR_ID, EMPTY_STR_ID), EMPTY_STR_ID);
+    EXPECT_EQ(fresh_idem.get(EMPTY_STR_ID).kind, ExprKind::EmptyStr);
+  }
 
   // (Ø | R) or (R | Ø) => R
-  EXPECT_EQ(*pool.make_alt(empty_set, lit_a), lit_a);
-  EXPECT_EQ(*pool.make_alt(lit_a, empty_set), lit_a);
+  EXPECT_EQ(b.alt(EMPTY_SET_ID, lit_a), lit_a);
+  EXPECT_EQ(b.alt(lit_a, EMPTY_SET_ID), lit_a);
 
   // (R | R) => R (Idempotency)
-  EXPECT_EQ(*pool.make_alt(lit_a, lit_a), lit_a);
+  EXPECT_EQ(b.alt(lit_a, lit_a), lit_a);
 
   // (A | B) == (B | A) (Commutativity)
-  const ExprId ab = *pool.make_alt(lit_a, lit_b);
-  EXPECT_EQ(ab, *pool.make_alt(lit_b, lit_a));
+  const ExprId ab = b.alt(lit_a, lit_b);
+  EXPECT_EQ(ab, b.alt(lit_b, lit_a));
 
   // Canonical right-associated sorted deduplication across 3-way alternations.
-  const ExprId bc = *pool.make_alt(lit_b, lit_c);
-  const ExprId ac = *pool.make_alt(lit_a, lit_c);
-  const ExprId abc = *pool.make_alt(lit_a, bc);
-  EXPECT_EQ(*pool.make_alt(ab, lit_c), abc);
-  EXPECT_EQ(*pool.make_alt(lit_c, ab), abc);
-  EXPECT_EQ(*pool.make_alt(ac, lit_b), abc);
-  EXPECT_EQ(*pool.make_alt(ab, bc), abc);
-  EXPECT_EQ(*pool.make_alt(abc, lit_b), abc);
+  const ExprId bc = b.alt(lit_b, lit_c);
+  const ExprId ac = b.alt(lit_a, lit_c);
+  const ExprId abc = b.alt(lit_a, bc);
+  EXPECT_EQ(b.alt(ab, lit_c), abc);
+  EXPECT_EQ(b.alt(lit_c, ab), abc);
+  EXPECT_EQ(b.alt(ac, lit_b), abc);
+  EXPECT_EQ(b.alt(ab, bc), abc);
+  EXPECT_EQ(b.alt(abc, lit_b), abc);
 
   // Nullability of (L | R) when L is non-nullable and R (with higher ExprId) is
   // nullable.
-  const ExprId opt_b = *pool.make_alt(lit_b, empty_str);
-  const ExprId opt_bb = *pool.make_concat(opt_b, opt_b);
-  EXPECT_TRUE(pool.is_nullable(*pool.make_alt(lit_a, opt_bb)));
+  const ExprId opt_b = b.alt(lit_b, EMPTY_STR_ID);
+  const ExprId opt_bb = b.cat(opt_b, opt_b);
+  EXPECT_TRUE(b.is_nullable(b.alt(lit_a, opt_bb)));
 
   // Star identities: INVALID_EXPR_ID, Ø* => ε, ε* => ε, and (R*)* => R*.
-  auto bad_star = pool.make_star(INVALID_EXPR_ID);
+  auto bad_star = b.raw().make_star(INVALID_EXPR_ID);
   ASSERT_FALSE(bad_star.has_value());
   EXPECT_EQ(bad_star.error(), REG_BADPAT);
-  EXPECT_EQ(*pool.make_star(empty_set), empty_str);
-  EXPECT_EQ(*pool.make_star(empty_str), empty_str);
+  EXPECT_EQ(b.star(EMPTY_SET_ID), EMPTY_STR_ID);
+  EXPECT_EQ(b.star(EMPTY_STR_ID), EMPTY_STR_ID);
 
-  const ExprId star_a = *pool.make_star(lit_a);
-  EXPECT_EQ(*pool.make_star(star_a), star_a);
-  EXPECT_TRUE(pool.is_nullable(star_a));
-  EXPECT_TRUE(Expr::make_star(lit_a) == Expr::make_star(lit_a));
-  EXPECT_FALSE(Expr::make_star(lit_a) == Expr::make_star(lit_b));
+  const ExprId star_a = b.star(lit_a);
+  EXPECT_EQ(b.star(star_a), star_a);
+  EXPECT_TRUE(b.is_nullable(star_a));
+  EXPECT_TRUE(Expr::make_star(lit_a, false, 1) ==
+              Expr::make_star(lit_a, false, 1));
+  EXPECT_FALSE(Expr::make_star(lit_a, false, 1) ==
+               Expr::make_star(lit_b, false, 1));
 
   // Repeat identities and interval coalescing in make_alt.
-  const ExprId plus_a = *pool.make_repeat(lit_a, 1, REPEAT_INF);
-  auto bad_rep_id = pool.make_repeat(INVALID_EXPR_ID, 1, 2);
-  auto bad_rep_range = pool.make_repeat(lit_a, 3, 2);
-  auto bad_rep_inf = pool.make_repeat(lit_a, REPEAT_INF, REPEAT_INF);
+  const ExprId plus_a = b.rep(lit_a, 1, REPEAT_INF);
+  auto bad_rep_id = b.raw().make_repeat(INVALID_EXPR_ID, 1, 2);
+  auto bad_rep_range = b.raw().make_repeat(lit_a, 3, 2);
+  auto bad_rep_inf = b.raw().make_repeat(lit_a, REPEAT_INF, REPEAT_INF);
   ASSERT_FALSE(bad_rep_id.has_value());
   ASSERT_FALSE(bad_rep_range.has_value());
   ASSERT_FALSE(bad_rep_inf.has_value());
   EXPECT_EQ(bad_rep_id.error(), REG_BADPAT);
   EXPECT_EQ(bad_rep_range.error(), REG_BADPAT);
   EXPECT_EQ(bad_rep_inf.error(), REG_BADPAT);
-  EXPECT_EQ(*pool.make_repeat(lit_a, 0, 0), empty_str);
-  EXPECT_EQ(*pool.make_repeat(empty_str, 2, 4), empty_str);
-  EXPECT_EQ(*pool.make_repeat(empty_set, 0, 3), empty_str);
-  EXPECT_EQ(*pool.make_repeat(empty_set, 1, 3), empty_set);
-  EXPECT_EQ(*pool.make_repeat(lit_a, 1, 1), lit_a);
-  EXPECT_EQ(*pool.make_repeat(lit_a, 0, REPEAT_INF), star_a);
-  EXPECT_EQ(*pool.make_repeat(star_a, 2, 4), star_a);
-  EXPECT_EQ(*pool.make_star(plus_a), star_a);
-  EXPECT_EQ(*pool.make_repeat(plus_a, 0, 3), star_a);
-  EXPECT_EQ(*pool.make_repeat(plus_a, 1, 5), plus_a);
-  EXPECT_EQ(*pool.make_repeat(plus_a, 1, REPEAT_INF), plus_a);
-  EXPECT_EQ(*pool.make_repeat(plus_a, 2, 5),
-            *pool.make_repeat(lit_a, 2, REPEAT_INF));
+  EXPECT_EQ(b.rep(lit_a, 0, 0), EMPTY_STR_ID);
+  EXPECT_EQ(b.rep(EMPTY_STR_ID, 2, 4), EMPTY_STR_ID);
+  EXPECT_EQ(b.rep(EMPTY_SET_ID, 0, 3), EMPTY_STR_ID);
+  EXPECT_EQ(b.rep(EMPTY_SET_ID, 1, 3), EMPTY_SET_ID);
+  EXPECT_EQ(b.rep(lit_a, 1, 1), lit_a);
+  EXPECT_EQ(b.rep(lit_a, 0, REPEAT_INF), star_a);
+  EXPECT_EQ(b.rep(star_a, 2, 4), star_a);
+  EXPECT_EQ(b.star(plus_a), star_a);
+  EXPECT_EQ(b.rep(plus_a, 0, 3), star_a);
+  EXPECT_EQ(b.rep(plus_a, 1, 5), plus_a);
+  EXPECT_EQ(b.rep(plus_a, 1, REPEAT_INF), plus_a);
+  EXPECT_EQ(b.rep(plus_a, 2, 5), b.rep(lit_a, 2, REPEAT_INF));
 
-  const ExprId rep_0_3 = *pool.make_repeat(lit_a, 0, 3);
-  const ExprId rep_1_3 = *pool.make_repeat(lit_a, 1, 3);
-  const ExprId rep_2_3 = *pool.make_repeat(lit_a, 2, 3);
-  const ExprId rep_3_4 = *pool.make_repeat(lit_a, 3, 4);
-  const ExprId rep_4_5 = *pool.make_repeat(lit_a, 4, 5);
-  const ExprId rep_5_6 = *pool.make_repeat(lit_a, 5, 6);
-  const ExprId rep_1_2 = *pool.make_repeat(lit_a, 1, 2);
-  const ExprId rep_1_6 = *pool.make_repeat(lit_a, 1, 6);
-  const ExprId rep_2_5 = *pool.make_repeat(lit_a, 2, 5);
-  EXPECT_EQ(*pool.make_alt(rep_2_3, rep_4_5), rep_2_5);
-  EXPECT_EQ(*pool.make_alt(lit_a, rep_2_3), rep_1_3);
-  EXPECT_EQ(*pool.make_alt(empty_str, plus_a), star_a);
-  EXPECT_EQ(*pool.make_alt(*pool.make_repeat(lit_a, 2, REPEAT_INF), star_a),
-            star_a);
-  EXPECT_EQ(*pool.make_alt(*pool.make_concat(rep_2_3, lit_b),
-                           *pool.make_concat(rep_4_5, lit_b)),
-            *pool.make_concat(rep_2_5, lit_b));
-  EXPECT_EQ(*pool.make_alt(*pool.make_concat(lit_b, rep_2_3),
-                           *pool.make_concat(lit_b, rep_4_5)),
-            *pool.make_concat(lit_b, rep_2_5));
+  const ExprId rep_0_3 = b.rep(lit_a, 0, 3);
+  const ExprId rep_1_3 = b.rep(lit_a, 1, 3);
+  const ExprId rep_2_3 = b.rep(lit_a, 2, 3);
+  const ExprId rep_3_4 = b.rep(lit_a, 3, 4);
+  const ExprId rep_4_5 = b.rep(lit_a, 4, 5);
+  const ExprId rep_5_6 = b.rep(lit_a, 5, 6);
+  const ExprId rep_1_2 = b.rep(lit_a, 1, 2);
+  const ExprId rep_1_6 = b.rep(lit_a, 1, 6);
+  const ExprId rep_2_5 = b.rep(lit_a, 2, 5);
+  EXPECT_EQ(b.alt(rep_2_3, rep_4_5), rep_2_5);
+  EXPECT_EQ(b.alt(lit_a, rep_2_3), rep_1_3);
+  EXPECT_EQ(b.alt(EMPTY_STR_ID, plus_a), star_a);
+  EXPECT_EQ(b.alt(b.rep(lit_a, 2, REPEAT_INF), star_a), star_a);
+  EXPECT_EQ(b.alt(b.cat(rep_2_3, lit_b), b.cat(rep_4_5, lit_b)),
+            b.cat(rep_2_5, lit_b));
+  EXPECT_EQ(b.alt(b.cat(lit_b, rep_2_3), b.cat(lit_b, rep_4_5)),
+            b.cat(lit_b, rep_2_5));
   // Shared-suffix Concat(X, S) | S and shared-prefix Concat(P, X) | P in both
   // argument orders.
-  EXPECT_EQ(*pool.make_alt(*pool.make_concat(rep_1_3, lit_b), lit_b),
-            *pool.make_concat(rep_0_3, lit_b));
-  EXPECT_EQ(*pool.make_alt(lit_b, *pool.make_concat(rep_1_3, lit_b)),
-            *pool.make_concat(rep_0_3, lit_b));
-  EXPECT_EQ(*pool.make_alt(*pool.make_concat(lit_b, rep_1_3), lit_b),
-            *pool.make_concat(lit_b, rep_0_3));
-  EXPECT_EQ(*pool.make_alt(lit_b, *pool.make_concat(lit_b, rep_1_3)),
-            *pool.make_concat(lit_b, rep_0_3));
+  EXPECT_EQ(b.alt(b.cat(rep_1_3, lit_b), lit_b), b.cat(rep_0_3, lit_b));
+  EXPECT_EQ(b.alt(lit_b, b.cat(rep_1_3, lit_b)), b.cat(rep_0_3, lit_b));
+  EXPECT_EQ(b.alt(b.cat(lit_b, rep_1_3), lit_b), b.cat(lit_b, rep_0_3));
+  EXPECT_EQ(b.alt(lit_b, b.cat(lit_b, rep_1_3)), b.cat(lit_b, rep_0_3));
   // Nested Repeat(R, 2, 3) | R coalesces symmetrically when R is a Repeat node.
-  const ExprId nested_rep_2_3 = *pool.make_repeat(rep_1_2, 2, 3);
-  const ExprId nested_rep_1_3 = *pool.make_repeat(rep_1_2, 1, 3);
-  EXPECT_EQ(*pool.make_alt(rep_1_2, nested_rep_2_3), nested_rep_1_3);
-  EXPECT_EQ(*pool.make_alt(nested_rep_2_3, rep_1_2), nested_rep_1_3);
+  const ExprId nested_rep_2_3 = b.rep(rep_1_2, 2, 3);
+  const ExprId nested_rep_1_3 = b.rep(rep_1_2, 1, 3);
+  EXPECT_EQ(b.alt(rep_1_2, nested_rep_2_3), nested_rep_1_3);
+  EXPECT_EQ(b.alt(nested_rep_2_3, rep_1_2), nested_rep_1_3);
   // Out-of-order 3-way interval bridging and 2-spine merges preserve
   // commutativity and associativity.
-  EXPECT_EQ(*pool.make_alt(*pool.make_alt(rep_1_2, rep_5_6), rep_3_4), rep_1_6);
-  EXPECT_EQ(*pool.make_alt(rep_3_4, *pool.make_alt(rep_1_2, rep_5_6)), rep_1_6);
-  const ExprId spine_empty_2_3 = *pool.make_alt(empty_str, rep_2_3);
-  const ExprId spine_empty_1 = *pool.make_alt(empty_str, lit_a);
-  EXPECT_EQ(*pool.make_alt(spine_empty_2_3, spine_empty_1), rep_0_3);
-  EXPECT_EQ(*pool.make_alt(spine_empty_1, spine_empty_2_3), rep_0_3);
-  const ExprId spine_a = *pool.make_alt(lit_c, rep_1_2);
-  const ExprId spine_b = *pool.make_alt(lit_b, rep_3_4);
-  EXPECT_EQ(*pool.make_alt(spine_a, spine_b), *pool.make_alt(spine_b, spine_a));
-  EXPECT_EQ(*pool.make_alt(*pool.make_alt(rep_2_3, lit_c), rep_4_5),
-            *pool.make_alt(rep_2_3, *pool.make_alt(lit_c, rep_4_5)));
-  const ExprId merged = *pool.make_alt(*pool.make_alt(lit_c, rep_2_3), rep_1_2);
-  EXPECT_EQ(merged, *pool.make_alt(lit_c, rep_1_3));
-  EXPECT_LT(pool.get(merged).bin.left, pool.get(merged).bin.right);
-  EXPECT_TRUE(pool.is_nullable(*pool.make_repeat(lit_a, 0, 2)));
-  EXPECT_FALSE(pool.is_nullable(rep_2_3));
-  EXPECT_TRUE(Expr::make_repeat(lit_a, 2, 3) == Expr::make_repeat(lit_a, 2, 3));
-  EXPECT_FALSE(Expr::make_repeat(lit_a, 2, 3) ==
-               Expr::make_repeat(lit_a, 2, 4));
+  EXPECT_EQ(b.alt(b.alt(rep_1_2, rep_5_6), rep_3_4), rep_1_6);
+  EXPECT_EQ(b.alt(rep_3_4, b.alt(rep_1_2, rep_5_6)), rep_1_6);
+  const ExprId spine_empty_2_3 = b.alt(EMPTY_STR_ID, rep_2_3);
+  const ExprId spine_empty_1 = b.alt(EMPTY_STR_ID, lit_a);
+  EXPECT_EQ(b.alt(spine_empty_2_3, spine_empty_1), rep_0_3);
+  EXPECT_EQ(b.alt(spine_empty_1, spine_empty_2_3), rep_0_3);
+  const ExprId spine_a = b.alt(lit_c, rep_1_2);
+  const ExprId spine_b = b.alt(lit_b, rep_3_4);
+  EXPECT_EQ(b.alt(spine_a, spine_b), b.alt(spine_b, spine_a));
+  EXPECT_EQ(b.alt(b.alt(rep_2_3, lit_c), rep_4_5),
+            b.alt(rep_2_3, b.alt(lit_c, rep_4_5)));
+  const ExprId merged = b.alt(b.alt(lit_c, rep_2_3), rep_1_2);
+  EXPECT_EQ(merged, b.alt(lit_c, rep_1_3));
+  EXPECT_LT(b.get(merged).bin.left, b.get(merged).bin.right);
+  EXPECT_TRUE(b.is_nullable(b.rep(lit_a, 0, 2)));
+  EXPECT_FALSE(b.is_nullable(rep_2_3));
+  EXPECT_TRUE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1) ==
+              Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1));
+  EXPECT_FALSE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1) ==
+               Expr::make_repeat(lit_a, 2, 4, NULLABLE_NEVER, 1));
 }
 
 TEST(LlvmLibcRegexExprTest, HermeticHundredPools) {
   for (size_t i = 0; i < 100; ++i) {
-    ExprPool pool;
-    const ExprId a = *pool.make_lit('a');
-    const ExprId b = *pool.make_lit('b');
-    const ExprId ab = *pool.make_concat(a, b);
+    ExprBuilder b;
+    const ExprId ab = b.cat(b.lit('a'), b.lit('b'));
     EXPECT_NE(ab, INVALID_EXPR_ID);
-    EXPECT_LE(pool.allocated_bytes(), size_t(1024));
+    EXPECT_LE(b.raw().allocated_bytes(), size_t(1024));
   }
 }
 
@@ -352,7 +322,7 @@ TEST(LlvmLibcRegexExprTest, MemoryLimits) {
   ExprPool pool;
   // Verify that the pool correctly enforces MAX_NODE_LIMIT (10000 nodes).
   // EmptySet (1), EmptyStr (2), and 'a' (3) occupy the first 3 slots.
-  const ExprId lit_a = *pool.make_lit('a');
+  const ExprId lit_a = ExprBuilder::unwrap(pool.make_lit('a'));
   ExprId current = lit_a;
   ExprId chain_24 = INVALID_EXPR_ID;
   ExprId alt_even = EMPTY_SET_ID;
@@ -403,14 +373,14 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
   // or out-of-range ExprIds.
   {
     ExprPool fresh;
-    EXPECT_FALSE(fresh.is_valid(EMPTY_SET_ID));
+    EXPECT_EQ(fresh.size(), size_t(0));
     EXPECT_TRUE(fresh.is_valid_input(EMPTY_SET_ID));
     EXPECT_TRUE(fresh.is_valid_input(EMPTY_STR_ID));
     EXPECT_FALSE(fresh.is_valid_input(INVALID_EXPR_ID));
     EXPECT_EQ(fresh.get(EMPTY_SET_ID).kind, ExprKind::EmptySet);
     EXPECT_EQ(fresh.get(EMPTY_STR_ID).kind, ExprKind::EmptyStr);
-    EXPECT_FALSE(fresh.is_nullable(EMPTY_SET_ID));
-    EXPECT_TRUE(fresh.is_nullable(EMPTY_STR_ID));
+    EXPECT_FALSE(fresh.is_nullable(EMPTY_SET_ID, ANCHOR_NONE));
+    EXPECT_TRUE(fresh.is_nullable(EMPTY_STR_ID, ANCHOR_NONE));
     EXPECT_EQ(fresh.allocated_bytes(), size_t(0));
     auto expect_badpat = [](const auto &res) {
       ASSERT_FALSE(res.has_value());
@@ -425,38 +395,27 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
     expect_badpat(fresh.make_anchor(0xFF));
   }
 
-  ExprPool pool;
-  auto bol = pool.make_anchor(ANCHOR_BOL);
-  auto eol = pool.make_anchor(ANCHOR_EOL);
-  auto both = pool.make_anchor(ANCHOR_BOL | ANCHOR_EOL);
-  auto lit_a = pool.make_lit('a');
-  ASSERT_TRUE(bol.has_value());
-  ASSERT_TRUE(eol.has_value());
-  ASSERT_TRUE(both.has_value());
-  ASSERT_TRUE(lit_a.has_value());
-  auto bol_eol = pool.make_concat(*bol, *eol);
-  auto bol_or_eol = pool.make_alt(*bol, *eol);
-  auto bol_or_a = pool.make_alt(*bol, *lit_a);
-  ASSERT_TRUE(bol_eol.has_value());
-  ASSERT_TRUE(bol_or_eol.has_value());
-  ASSERT_TRUE(bol_or_a.has_value());
-  auto rep_bol = pool.make_repeat(*bol, 2, 3);
-  auto rep_bol_0 = pool.make_repeat(*bol, 0, 3);
-  auto star_bol = pool.make_star(*bol);
-  auto rep_bol_or_a = pool.make_repeat(*bol_or_a, 2, 3);
-  ASSERT_TRUE(rep_bol.has_value());
-  ASSERT_TRUE(rep_bol_0.has_value());
-  ASSERT_TRUE(star_bol.has_value());
-  ASSERT_TRUE(rep_bol_or_a.has_value());
-  EXPECT_EQ(pool.get(*bol).nullable_mask, uint8_t(0b1010));
-  EXPECT_EQ(pool.get(*eol).nullable_mask, uint8_t(0b1100));
-  EXPECT_EQ(pool.get(*both).nullable_mask, uint8_t(0b1000));
-  EXPECT_EQ(pool.get(*bol_eol).nullable_mask, uint8_t(0b1000));
-  EXPECT_EQ(pool.get(*bol_or_eol).nullable_mask, uint8_t(0b1110));
-  EXPECT_EQ(pool.get(*rep_bol).nullable_mask, uint8_t(0b1010));
-  EXPECT_EQ(pool.get(*rep_bol_0).nullable_mask, uint8_t(0b1111));
-  EXPECT_EQ(pool.get(*star_bol).nullable_mask, uint8_t(0b1111));
-  EXPECT_EQ(pool.get(*rep_bol_or_a).nullable_mask, uint8_t(0b1010));
+  ExprBuilder b;
+  const ExprId bol = b.anchor(ANCHOR_BOL);
+  const ExprId eol = b.anchor(ANCHOR_EOL);
+  const ExprId both = b.anchor(ANCHOR_BOL | ANCHOR_EOL);
+  const ExprId lit_a = b.lit('a');
+  const ExprId bol_eol = b.cat(bol, eol);
+  const ExprId bol_or_eol = b.alt(bol, eol);
+  const ExprId bol_or_a = b.alt(bol, lit_a);
+  const ExprId rep_bol = b.rep(bol, 2, 3);
+  const ExprId rep_bol_0 = b.rep(bol, 0, 3);
+  const ExprId star_bol = b.star(bol);
+  const ExprId rep_bol_or_a = b.rep(bol_or_a, 2, 3);
+  EXPECT_EQ(b.get(bol).nullable_mask, uint8_t(0b1010));
+  EXPECT_EQ(b.get(eol).nullable_mask, uint8_t(0b1100));
+  EXPECT_EQ(b.get(both).nullable_mask, uint8_t(0b1000));
+  EXPECT_EQ(b.get(bol_eol).nullable_mask, uint8_t(0b1000));
+  EXPECT_EQ(b.get(bol_or_eol).nullable_mask, uint8_t(0b1110));
+  EXPECT_EQ(b.get(rep_bol).nullable_mask, uint8_t(0b1010));
+  EXPECT_EQ(b.get(rep_bol_0).nullable_mask, uint8_t(0b1111));
+  EXPECT_EQ(b.get(star_bol).nullable_mask, uint8_t(0b1111));
+  EXPECT_EQ(b.get(rep_bol_or_a).nullable_mask, uint8_t(0b1010));
 }
 
 TEST(LlvmLibcRegexExprTest, DeepConcatFlatteningAndPrefixCoalesce) {

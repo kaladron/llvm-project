@@ -24,6 +24,8 @@ add_object_library(
     libc.src.__support.hash
     libc.src.__support.libc_assert
     libc.src.__support.macros.optimization
+  CXX_STANDARD
+    20
 )
 
 add_header_library(
@@ -58,6 +60,8 @@ add_object_library(
     libc.src.__support.libc_assert
     libc.src.__support.macros.attributes
     libc.src.__support.macros.optimization
+  CXX_STANDARD
+    20
 )
 
 add_object_library(
@@ -85,4 +89,6 @@ add_object_library(
     libc.src.__support.error_or
     libc.src.__support.libc_assert
     libc.src.__support.macros.attributes
+  CXX_STANDARD
+    20
 )

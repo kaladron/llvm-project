@@ -14,6 +14,7 @@
 #include "src/regex/regcomp.h"
 
 #include "hdr/regex_macros.h"
+#include "hdr/types/size_t.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/checked_ptr.h"
 #include "src/__support/common.h"

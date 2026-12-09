@@ -95,6 +95,11 @@ class ExprPool {
     return (hashtable_capacity * MAX_LOAD_NUMERATOR) / MAX_LOAD_DENOMINATOR;
   }
 
+  /// Returns true iff id refers to an interned node in this pool.
+  constexpr bool is_valid(ExprId id) const {
+    return id != INVALID_EXPR_ID && id <= node_count;
+  }
+
   /// Single choke point mapping a 1-based ExprId to its 2D block/node slot.
   Expr &slot_at(ExprId id) const {
     LIBC_ASSERT(id != INVALID_EXPR_ID && id <= node_count);
@@ -143,11 +148,6 @@ public:
   ExprPool(ExprPool &&) = delete;
   ExprPool &operator=(ExprPool &&) = delete;
 
-  /// Returns true iff id refers to an interned node in this pool.
-  constexpr bool is_valid(ExprId id) const {
-    return id != INVALID_EXPR_ID && id <= node_count;
-  }
-
   /// Returns true iff id is an interned node or one of the two constant empty
   /// sentinels (EMPTY_SET_ID / EMPTY_STR_ID) usable before lazy init.
   constexpr bool is_valid_input(ExprId id) const {
@@ -174,9 +174,11 @@ public:
     return byte_sets[id];
   }
 
-  /// O(1) unconditional nullability query for a valid ExprId.
-  bool is_nullable(ExprId id) const {
-    return (get(id).nullable_mask & 1u) != 0;
+  /// Evaluates whether id can match the empty string at a boundary position
+  /// with the given active AnchorKind bitmask in O(1) via the 4-bit mask.
+  bool is_nullable(ExprId id, uint8_t anchor_ctx) const {
+    return ((get(id).nullable_mask >> (anchor_ctx & ALL_ANCHORS_MASK)) &
+            NULLABLE_NO_ANCHORS) != 0;
   }
 
   /// Returns the number of unique AST nodes currently interned in this pool.

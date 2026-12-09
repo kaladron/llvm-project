@@ -88,8 +88,8 @@ public:
 
     constexpr size_t mask() const { return table.size() - 1; }
 
-    ExprId &operator*() const { return table[idx]; }
-    Iterator &operator++() {
+    constexpr ExprId &operator*() const { return table[idx]; }
+    constexpr Iterator &operator++() {
       // Advance by increasing step sizes (triangular probing) rather than
       // sequentially; visiting buckets out of order is intentional.
       ++step;
@@ -99,13 +99,13 @@ public:
     constexpr bool operator!=(Sentinel) const { return step != table.size(); }
   };
 
-  BucketProber(cpp::span<ExprId> t, uint32_t hash)
+  constexpr BucketProber(cpp::span<ExprId> t, uint32_t hash)
       : table(t), start_idx(hash & (t.size() - 1)) {
     LIBC_ASSERT(!t.empty() && (t.size() & mask()) == 0);
   }
 
-  Iterator begin() const { return {table, start_idx, 0}; }
-  Sentinel end() const { return {}; }
+  constexpr Iterator begin() const { return {table, start_idx, 0}; }
+  constexpr Sentinel end() const { return {}; }
 };
 
 constexpr size_t INLINE_SPINE_CAPACITY = 16;
