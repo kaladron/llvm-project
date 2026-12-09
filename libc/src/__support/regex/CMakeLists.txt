@@ -18,9 +18,11 @@ add_object_library(
     libc.src.__support.CPP.bitset
     libc.src.__support.CPP.new
     libc.src.__support.CPP.optional
+    libc.src.__support.CPP.span
     libc.src.__support.CPP.string_view
     libc.src.__support.CPP.unique_ptr
     libc.src.__support.CPP.utility
+    libc.src.__support.ctype_utils
     libc.src.__support.error_or
     libc.src.__support.hash
     libc.src.__support.libc_assert

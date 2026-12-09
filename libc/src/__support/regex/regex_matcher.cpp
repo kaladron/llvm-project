@@ -40,10 +40,16 @@ constexpr uint8_t ctx_at(cpp::string_view input, size_t pos, int cflags,
   return anchor_ctx_at(input, pos, cflags, eflags);
 }
 
-// Swaps ANCHOR_BOL and ANCHOR_EOL bits when reversing direction.
+// Swaps directional AnchorKind bits when reversing scan direction:
+// BOL <-> EOL, BOW <-> EOW, BUF_BOL <-> BUF_EOL; WB and NWB are symmetric.
 constexpr uint8_t swap_anchors(uint8_t mask) {
   return static_cast<uint8_t>(((mask & ANCHOR_BOL) ? ANCHOR_EOL : 0) |
-                              ((mask & ANCHOR_EOL) ? ANCHOR_BOL : 0));
+                              ((mask & ANCHOR_EOL) ? ANCHOR_BOL : 0) |
+                              ((mask & ANCHOR_BOW) ? ANCHOR_EOW : 0) |
+                              ((mask & ANCHOR_EOW) ? ANCHOR_BOW : 0) |
+                              (mask & (ANCHOR_WB | ANCHOR_NWB)) |
+                              ((mask & ANCHOR_BUF_BOL) ? ANCHOR_BUF_EOL : 0) |
+                              ((mask & ANCHOR_BUF_EOL) ? ANCHOR_BUF_BOL : 0));
 }
 
 // Computes the active AnchorKind bitmask at pos as a backward scan sees it:

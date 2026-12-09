@@ -20,6 +20,7 @@
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/bitset.h"
 #include "src/__support/CPP/string_view.h"
+#include "src/__support/ctype_utils.h"
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
@@ -55,13 +56,23 @@ enum AnchorKind : uint8_t {
   ANCHOR_NONE = 0,
   ANCHOR_BOL = 1 << 0,
   ANCHOR_EOL = 1 << 1,
+  ANCHOR_BOW = 1 << 2,
+  ANCHOR_EOW = 1 << 3,
+  ANCHOR_WB = 1 << 4,
+  ANCHOR_NWB = 1 << 5,
+  ANCHOR_BUF_BOL = 1 << 6,
+  ANCHOR_BUF_EOL = 1 << 7,
 };
 
+/// Mask of the two basic line anchors tracked directly by Expr::nullable_mask.
+inline constexpr uint8_t BASIC_ANCHORS_MASK = ANCHOR_BOL | ANCHOR_EOL;
+static_assert(BASIC_ANCHORS_MASK == 0x3,
+              "4-bit nullable_mask covers exactly 2 basic anchor bits");
 /// Mask of all supported AnchorKind flags.
-inline constexpr uint8_t ALL_ANCHORS_MASK = ANCHOR_BOL | ANCHOR_EOL;
-static_assert(ALL_ANCHORS_MASK == 0x3,
-              "4-bit nullable_mask covers exactly 2 anchor bits");
-/// 4-bit nullability truth table masks across anchor_ctx values 0..3.
+inline constexpr uint8_t ALL_ANCHORS_MASK =
+    ANCHOR_BOL | ANCHOR_EOL | ANCHOR_BOW | ANCHOR_EOW | ANCHOR_WB | ANCHOR_NWB |
+    ANCHOR_BUF_BOL | ANCHOR_BUF_EOL;
+/// 4-bit nullability truth table masks across basic anchor_ctx values 0..3.
 inline constexpr uint8_t NULLABLE_NEVER = 0x0;
 inline constexpr uint8_t NULLABLE_NO_ANCHORS = 1u << ANCHOR_NONE;
 inline constexpr uint8_t NULLABLE_ALWAYS = 0xF;
@@ -121,12 +132,16 @@ struct Expr {
 
   /// The type of this expression node.
   ExprKind kind = ExprKind::EmptySet;
-  /// 4-bit truth table of empty-string nullability across anchor_ctx 0..3
-  /// (bit c is 1 iff this node matches empty when active anchors == c).
+  /// 4-bit truth table of empty-string nullability across basic anchor_ctx 0..3
+  /// (bit c is 1 iff this node matches empty when active basic anchors == c).
+  /// When has_extended_anchors is true, nullable_mask is NULLABLE_NEVER and
+  /// nullability is evaluated iteratively against the full 8-bit anchor_ctx.
   uint8_t nullable_mask : 4 = NULLABLE_NEVER;
   /// Whether this expression or any child may participate in alternation
   /// coalescing or subsumption (EmptyStr, Star, or Repeat).
   bool can_coalesce : 1 = false;
+  /// True iff empty-string nullability depends on extended word/buffer anchors.
+  bool has_extended_anchors : 1 = false;
   /// Saturated cumulative repetition multiplier for O(1) DAG expansion checks.
   uint16_t rep_expansion = 1;
   /// Precomputed 32-bit structural hash for O(1) lookup and rehashing.
@@ -168,7 +183,10 @@ private:
   /// Create an Anchor node.
   constexpr Expr(uint8_t mask)
       : kind(ExprKind::Anchor),
-        nullable_mask(anchor_nullable_mask(mask) & NULLABLE_ALWAYS),
+        nullable_mask(((mask & ~BASIC_ANCHORS_MASK) != 0)
+                          ? NULLABLE_NEVER
+                          : (anchor_nullable_mask(mask) & NULLABLE_ALWAYS)),
+        has_extended_anchors((mask & ~BASIC_ANCHORS_MASK) != 0),
         anchor_mask(mask) {}
   /// Create a ByteSet node.
   constexpr Expr(uint32_t bs_id)
@@ -179,16 +197,19 @@ private:
         can_coalesce(true), rep_expansion(exp), body(b) {}
   /// Create a Repeat node.
   constexpr Expr(ExprId b, uint16_t min_rep, uint16_t max_rep,
-                 uint8_t body_null_mask, uint16_t exp)
+                 uint8_t body_null_mask, bool body_ext_anchors, uint16_t exp)
       : kind(ExprKind::Repeat),
         nullable_mask(((min_rep == 0) ? NULLABLE_ALWAYS : body_null_mask) &
                       NULLABLE_ALWAYS),
-        can_coalesce(true), rep_expansion(exp), rep{b, min_rep, max_rep} {}
+        can_coalesce(true),
+        has_extended_anchors(min_rep > 0 && body_ext_anchors),
+        rep_expansion(exp), rep{b, min_rep, max_rep} {}
   /// Create a binary node (Concat or Alt).
-  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, uint16_t exp,
-                 ExprId l, ExprId r)
+  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, bool ext_anchors,
+                 uint16_t exp, ExprId l, ExprId r)
       : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS),
-        can_coalesce(coalesce), rep_expansion(exp), bin{l, r} {}
+        can_coalesce(coalesce), has_extended_anchors(ext_anchors),
+        rep_expansion(exp), bin{l, r} {}
 
 public:
   static constexpr Expr make_empty_set() {
@@ -211,16 +232,18 @@ public:
   }
   static constexpr Expr make_repeat(ExprId b, uint16_t min_rep,
                                     uint16_t max_rep, uint8_t body_null_mask,
-                                    uint16_t exp) {
-    return Expr(b, min_rep, max_rep, body_null_mask, exp);
+                                    bool body_ext_anchors, uint16_t exp) {
+    return Expr(b, min_rep, max_rep, body_null_mask, body_ext_anchors, exp);
   }
   static constexpr Expr make_concat(ExprId l, ExprId r, uint8_t null_mask,
-                                    bool coalesce, uint16_t exp) {
-    return Expr(ExprKind::Concat, null_mask, coalesce, exp, l, r);
+                                    bool coalesce, bool ext_anchors,
+                                    uint16_t exp) {
+    return Expr(ExprKind::Concat, null_mask, coalesce, ext_anchors, exp, l, r);
   }
   static constexpr Expr make_alt(ExprId l, ExprId r, uint8_t null_mask,
-                                 bool coalesce, uint16_t exp) {
-    return Expr(ExprKind::Alt, null_mask, coalesce, exp, l, r);
+                                 bool coalesce, bool ext_anchors,
+                                 uint16_t exp) {
+    return Expr(ExprKind::Alt, null_mask, coalesce, ext_anchors, exp, l, r);
   }
 
   /// Equivalence check for hash-consing.
@@ -264,17 +287,38 @@ struct MatchSpan {
   size_t end = 0;
 };
 
+/// Returns true iff byte c is a POSIX C-locale word character ([A-Za-z0-9_]).
+LIBC_INLINE constexpr bool is_word_byte(uint8_t c) {
+  return internal::isalnum(static_cast<char>(c)) || c == '_';
+}
+
 /// Computes the active AnchorKind bitmask at boundary position pos in input.
 LIBC_INLINE constexpr uint8_t anchor_ctx_at(cpp::string_view input, size_t pos,
                                             int cflags, int eflags) {
   LIBC_ASSERT(pos <= input.size());
   uint8_t ctx = ANCHOR_NONE;
-  if ((pos == 0 && !(eflags & REG_NOTBOL)) ||
-      (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n'))
+  const bool at_buf_start = pos == 0 && !(eflags & REG_NOTBOL);
+  const bool at_buf_end = pos == input.size() && !(eflags & REG_NOTEOL);
+  if (at_buf_start)
+    ctx |= ANCHOR_BOL | ANCHOR_BUF_BOL;
+  else if (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n')
     ctx |= ANCHOR_BOL;
-  if ((pos == input.size() && !(eflags & REG_NOTEOL)) ||
-      (pos < input.size() && (cflags & REG_NEWLINE) && input[pos] == '\n'))
+  if (at_buf_end)
+    ctx |= ANCHOR_EOL | ANCHOR_BUF_EOL;
+  else if (pos < input.size() && (cflags & REG_NEWLINE) && input[pos] == '\n')
     ctx |= ANCHOR_EOL;
+  const bool w_prev =
+      pos > 0 && is_word_byte(static_cast<uint8_t>(input[pos - 1]));
+  const bool w_curr =
+      pos < input.size() && is_word_byte(static_cast<uint8_t>(input[pos]));
+  if (!w_prev && w_curr)
+    ctx |= ANCHOR_BOW;
+  if (w_prev && !w_curr)
+    ctx |= ANCHOR_EOW;
+  if (w_prev != w_curr)
+    ctx |= ANCHOR_WB;
+  else
+    ctx |= ANCHOR_NWB;
   return ctx;
 }
 

@@ -111,6 +111,7 @@ class ExprPool {
   bool ensure_initialized();
   bool allocate_block();
   bool grow_hashtable();
+  bool is_nullable_extended(ExprId id, uint8_t anchor_ctx) const;
 
   struct ReverseExprIdStack;
 
@@ -175,9 +176,14 @@ public:
   }
 
   /// Evaluates whether id can match the empty string at a boundary position
-  /// with the given active AnchorKind bitmask in O(1) via the 4-bit mask.
+  /// with the given active AnchorKind bitmask.  Uses the 4-bit nullable_mask
+  /// fast path in O(1) whenever no extended word/buffer anchors affect
+  /// nullability.
   bool is_nullable(ExprId id, uint8_t anchor_ctx) const {
-    return ((get(id).nullable_mask >> (anchor_ctx & ALL_ANCHORS_MASK)) &
+    const Expr e = get(id);
+    if (LIBC_UNLIKELY(e.has_extended_anchors))
+      return is_nullable_extended(id, anchor_ctx);
+    return ((e.nullable_mask >> (anchor_ctx & BASIC_ANCHORS_MASK)) &
             NULLABLE_NO_ANCHORS) != 0;
   }
 

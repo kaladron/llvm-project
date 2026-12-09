@@ -279,6 +279,144 @@ ErrorOr<ExprId> ExprPool::make_anchor(uint8_t mask) {
   return intern(Expr::make_anchor(mask));
 }
 
+bool ExprPool::is_nullable_extended(ExprId id, uint8_t anchor_ctx) const {
+  struct NullFrame {
+    ExprId right;
+    bool is_concat;
+  };
+  constexpr size_t INLINE_CAP = 16;
+  NullFrame inline_buf[INLINE_CAP];
+  cpp::unique_ptr<NullFrame[]> heap_buf;
+  NullFrame *data = inline_buf;
+  size_t len = 0;
+  size_t cap = INLINE_CAP;
+
+  auto push_frame = [&](ExprId right, bool is_concat) -> bool {
+    if (len == cap) {
+      if (cap >= MAX_NODE_LIMIT)
+        return false;
+      size_t new_cap = cpp::min(cap * GROWTH_FACTOR, MAX_NODE_LIMIT);
+      auto next = make_unique_for_overwrite<NullFrame[]>(new_cap);
+      if (!next)
+        return false;
+      for (size_t i = 0; i < len; ++i)
+        next[i] = data[i];
+      heap_buf = next.take_unique();
+      data = heap_buf.get();
+      cap = new_cap;
+    }
+    data[len] = {right, is_concat};
+    ++len;
+    return true;
+  };
+
+  auto fast_nullable = [anchor_ctx](const Expr &e) -> bool {
+    return ((e.nullable_mask >> (anchor_ctx & BASIC_ANCHORS_MASK)) &
+            NULLABLE_NO_ANCHORS) != 0;
+  };
+
+  ExprId cur = id;
+  while (true) {
+    bool val = false;
+    while (true) {
+      const Expr e = get(cur);
+      if (!e.has_extended_anchors) {
+        val = fast_nullable(e);
+        break;
+      }
+      switch (e.kind) {
+      case ExprKind::Anchor:
+        val = (anchor_ctx & e.anchor_mask) == e.anchor_mask;
+        break;
+      case ExprKind::Repeat:
+        if (e.rep.min == 0) {
+          val = true;
+          break;
+        }
+        cur = e.rep.body;
+        continue;
+      case ExprKind::Concat: {
+        const Expr le = get(e.bin.left);
+        if (!le.has_extended_anchors) {
+          if (!fast_nullable(le)) {
+            val = false;
+            break;
+          }
+          cur = e.bin.right;
+          continue;
+        }
+        const Expr re = get(e.bin.right);
+        if (!re.has_extended_anchors) {
+          if (!fast_nullable(re)) {
+            val = false;
+            break;
+          }
+          cur = e.bin.left;
+          continue;
+        }
+        if (!push_frame(e.bin.right, /*is_concat=*/true))
+          return false;
+        cur = e.bin.left;
+        continue;
+      }
+      case ExprKind::Alt: {
+        const Expr le = get(e.bin.left);
+        if (!le.has_extended_anchors) {
+          if (fast_nullable(le)) {
+            val = true;
+            break;
+          }
+          cur = e.bin.right;
+          continue;
+        }
+        const Expr re = get(e.bin.right);
+        if (!re.has_extended_anchors) {
+          if (fast_nullable(re)) {
+            val = true;
+            break;
+          }
+          cur = e.bin.left;
+          continue;
+        }
+        if (!push_frame(e.bin.right, /*is_concat=*/false))
+          return false;
+        cur = e.bin.left;
+        continue;
+      }
+      case ExprKind::EmptySet:
+      case ExprKind::EmptyStr:
+      case ExprKind::Literal:
+      case ExprKind::ByteSet:
+      case ExprKind::Star:
+        LIBC_ASSERT(false);
+        return false;
+      }
+      break;
+    }
+
+    bool descend = false;
+    while (len > 0) {
+      --len;
+      const NullFrame f = data[len];
+      if (f.is_concat) {
+        if (val) {
+          cur = f.right;
+          descend = true;
+          break;
+        }
+      } else {
+        if (!val) {
+          cur = f.right;
+          descend = true;
+          break;
+        }
+      }
+    }
+    if (!descend)
+      return val;
+  }
+}
+
 ErrorOr<ExprId> ExprPool::make_byte_set(const ByteSet &bs) {
   size_t count = 0;
   uint8_t first_bit = 0;
@@ -402,6 +540,7 @@ ErrorOr<ExprId> ExprPool::make_repeat(ExprId body, uint16_t min, uint16_t max) {
     return make_repeat(be.rep.body, min, REPEAT_INF);
   uint16_t factor = (max == REPEAT_INF) ? min : max;
   return intern(Expr::make_repeat(body, min, max, be.nullable_mask,
+                                  be.has_extended_anchors,
                                   scale_exp(be.rep_expansion, factor)));
 }
 
@@ -414,10 +553,18 @@ ErrorOr<ExprId> ExprPool::intern_concat_node(ExprId l, ExprId r) {
   if (le.kind == ExprKind::Star &&
       (l == r || (re.kind == ExprKind::Concat && l == re.bin.left)))
     return r;
-  return intern(Expr::make_concat(
-      l, r, static_cast<uint8_t>(le.nullable_mask & re.nullable_mask),
-      le.can_coalesce || re.can_coalesce,
-      cpp::max(le.rep_expansion, re.rep_expansion)));
+  const bool never_null =
+      (!le.has_extended_anchors && le.nullable_mask == NULLABLE_NEVER) ||
+      (!re.has_extended_anchors && re.nullable_mask == NULLABLE_NEVER);
+  const bool ext =
+      !never_null && (le.has_extended_anchors || re.has_extended_anchors);
+  const uint8_t mask =
+      (never_null || ext)
+          ? NULLABLE_NEVER
+          : static_cast<uint8_t>(le.nullable_mask & re.nullable_mask);
+  return intern(
+      Expr::make_concat(l, r, mask, le.can_coalesce || re.can_coalesce, ext,
+                        cpp::max(le.rep_expansion, re.rep_expansion)));
 }
 
 // Interns a canonical right-associated, strictly sorted Alt(l, r) node with
@@ -428,11 +575,21 @@ ErrorOr<ExprId> ExprPool::intern_alt_node(ExprId l, ExprId r) {
   LIBC_ASSERT(l != EMPTY_SET_ID && r != EMPTY_SET_ID);
   LIBC_ASSERT(le.kind != ExprKind::Alt);
   LIBC_ASSERT(l < ((re.kind == ExprKind::Alt) ? re.bin.left : r));
-  return intern(Expr::make_alt(
-      l, r, static_cast<uint8_t>(le.nullable_mask | re.nullable_mask),
-      le.can_coalesce || re.can_coalesce || is_char_matcher(le.kind) ||
-          is_char_matcher(re.kind),
-      cpp::max(le.rep_expansion, re.rep_expansion)));
+  const bool always_null =
+      (!le.has_extended_anchors && le.nullable_mask == NULLABLE_ALWAYS) ||
+      (!re.has_extended_anchors && re.nullable_mask == NULLABLE_ALWAYS);
+  const bool ext =
+      !always_null && (le.has_extended_anchors || re.has_extended_anchors);
+  const uint8_t mask =
+      always_null
+          ? NULLABLE_ALWAYS
+          : (ext ? NULLABLE_NEVER
+                 : static_cast<uint8_t>(le.nullable_mask | re.nullable_mask));
+  return intern(
+      Expr::make_alt(l, r, mask,
+                     le.can_coalesce || re.can_coalesce ||
+                         is_char_matcher(le.kind) || is_char_matcher(re.kind),
+                     ext, cpp::max(le.rep_expansion, re.rep_expansion)));
 }
 
 // Prepends head onto an existing Alt spine (or returns head if tail is empty).

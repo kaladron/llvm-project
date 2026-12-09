@@ -18,7 +18,9 @@
 #include "test/src/__support/regex/expr_builder.h"
 
 using LIBC_NAMESPACE::regex::ANCHOR_BOL;
+using LIBC_NAMESPACE::regex::ANCHOR_BOW;
 using LIBC_NAMESPACE::regex::ANCHOR_EOL;
+using LIBC_NAMESPACE::regex::ANCHOR_EOW;
 using LIBC_NAMESPACE::regex::ANCHOR_NONE;
 using LIBC_NAMESPACE::regex::ByteSet;
 using LIBC_NAMESPACE::regex::EMPTY_SET_ID;
@@ -165,10 +167,12 @@ TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesConcat) {
   // children.
   EXPECT_FALSE(Expr::make_empty_set() == Expr::make_literal('a'));
   EXPECT_FALSE(Expr::make_literal('a') == Expr::make_literal('b'));
-  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, 1) ==
-               Expr::make_concat(lit_a, opt_b, NULLABLE_NEVER, false, 1));
-  EXPECT_FALSE(Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, 1) ==
-               Expr::make_concat(lit_b, lit_b, NULLABLE_NEVER, false, 1));
+  EXPECT_FALSE(
+      Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, false, 1) ==
+      Expr::make_concat(lit_a, opt_b, NULLABLE_NEVER, false, false, 1));
+  EXPECT_FALSE(
+      Expr::make_concat(lit_a, lit_b, NULLABLE_NEVER, false, false, 1) ==
+      Expr::make_concat(lit_b, lit_b, NULLABLE_NEVER, false, false, 1));
 }
 
 TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesAltAndStar) {
@@ -313,10 +317,10 @@ TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesAltAndStar) {
   EXPECT_LT(b.get(merged).bin.left, b.get(merged).bin.right);
   EXPECT_TRUE(b.is_nullable(b.rep(lit_a, 0, 2)));
   EXPECT_FALSE(b.is_nullable(rep_2_3));
-  EXPECT_TRUE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1) ==
-              Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1));
-  EXPECT_FALSE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, 1) ==
-               Expr::make_repeat(lit_a, 2, 4, NULLABLE_NEVER, 1));
+  EXPECT_TRUE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, false, 1) ==
+              Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, false, 1));
+  EXPECT_FALSE(Expr::make_repeat(lit_a, 2, 3, NULLABLE_NEVER, false, 1) ==
+               Expr::make_repeat(lit_a, 2, 4, NULLABLE_NEVER, false, 1));
 }
 
 TEST(LlvmLibcRegexExprTest, HermeticHundredPools) {
@@ -400,9 +404,7 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
     expect_badpat(fresh.make_repeat(999, 1, 2));
     expect_badpat(fresh.make_concat(999, EMPTY_STR_ID));
     expect_badpat(fresh.make_alt(EMPTY_SET_ID, 999));
-    expect_badpat(fresh.make_anchor(0x04));
-    expect_badpat(fresh.make_anchor(ANCHOR_BOL | 0x04));
-    expect_badpat(fresh.make_anchor(0xFF));
+    expect_badpat(fresh.make_anchor(ANCHOR_NONE));
   }
 
   ExprBuilder b;
@@ -426,6 +428,21 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
   EXPECT_EQ(b.get(rep_bol_0).nullable_mask, uint8_t(0b1111));
   EXPECT_EQ(b.get(star_bol).nullable_mask, uint8_t(0b1111));
   EXPECT_EQ(b.get(rep_bol_or_a).nullable_mask, uint8_t(0b1010));
+
+  // Extended word/buffer anchors set has_extended_anchors and evaluate
+  // nullability iteratively against the full 8-bit anchor_ctx.
+  const ExprId bow = b.anchor(ANCHOR_BOW);
+  const ExprId eow = b.anchor(ANCHOR_EOW);
+  const ExprId bow_or_eow = b.alt(bow, eow);
+  const ExprId bow_and_bol = b.cat(bow, bol);
+  EXPECT_TRUE(b.get(bow).has_extended_anchors);
+  EXPECT_TRUE(b.get(bow_or_eow).has_extended_anchors);
+  EXPECT_TRUE(b.get(bow_and_bol).has_extended_anchors);
+  EXPECT_TRUE(b.raw().is_nullable(bow_or_eow, ANCHOR_BOW));
+  EXPECT_TRUE(b.raw().is_nullable(bow_or_eow, ANCHOR_EOW));
+  EXPECT_FALSE(b.raw().is_nullable(bow_or_eow, ANCHOR_BOL));
+  EXPECT_TRUE(b.raw().is_nullable(bow_and_bol, ANCHOR_BOW | ANCHOR_BOL));
+  EXPECT_FALSE(b.raw().is_nullable(bow_and_bol, ANCHOR_BOW));
 }
 
 TEST(LlvmLibcRegexExprTest, DeepConcatFlatteningAndPrefixCoalesce) {

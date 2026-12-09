@@ -115,3 +115,70 @@ TEST(LlvmLibcRegexFlagsTest, NospecLiteralPatterns) {
   check_match("a*b", "xxA*Byy", REG_NOSPEC | REG_ICASE, 0, 2, 5);
   check_match("", "abc", REG_NOSPEC, 0, 0, 0);
 }
+
+TEST(LlvmLibcRegexFlagsTest, WordBoundariesAndBufferAnchors) {
+  // \b word boundary and near-miss rejections.
+  check_match(R"(\bcat\b)", "a cat!", REG_EXTENDED, 0, 2, 5);
+  check_match(R"(\bcat\b)", "cat", REG_EXTENDED, 0, 0, 3);
+  check_match(R"(\bcat\b)", "catfish", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\bcat\b)", "tomcat", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\bcat\b)", "scat", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\bcat\b)", "_cat_", REG_EXTENDED, REG_NOMATCH);
+
+  // \B non-word boundary.
+  check_match(R"(\Bcat\B)", "scatter", REG_EXTENDED, 0, 1, 4);
+  check_match(R"(\Bcat\B)", "cat", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\Bcat\B)", "catfish", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\Bcat\B)", "tomcat", REG_EXTENDED, REG_NOMATCH);
+
+  // \< / [[:<:]] start-of-word and \> / [[:>:]] end-of-word (ERE and BRE).
+  check_match(R"(\<cat)", "catfish", REG_EXTENDED, 0, 0, 3);
+  check_match(R"(\<cat)", "cat", REG_EXTENDED, 0, 0, 3);
+  check_match(R"(\<cat)", "tomcat", REG_EXTENDED, REG_NOMATCH);
+  check_match("[[:<:]]cat", "x-catfish", 0, 0, 2, 5);
+  check_match("[[:<:]]cat", "tomcat", 0, REG_NOMATCH);
+
+  check_match(R"(cat\>)", "tomcat", REG_EXTENDED, 0, 3, 6);
+  check_match(R"(cat\>)", "cat", REG_EXTENDED, 0, 0, 3);
+  check_match(R"(cat\>)", "catfish", REG_EXTENDED, REG_NOMATCH);
+  check_match("cat[[:>:]]", "tomcat-x", 0, 0, 3, 6);
+  check_match("cat[[:>:]]", "catfish", 0, REG_NOMATCH);
+
+  // Non-ASCII bytes (> 0x7F) are non-word characters in the C/POSIX locale.
+  check_match(R"(\bcat\b)",
+              "\xC3\xA9"
+              "cat\xC3\xA9",
+              REG_EXTENDED, 0, 2, 5);
+
+  // Empty string has no word boundary (\B matches, \b / \< / \> do not).
+  check_match(R"(\B)", "", REG_EXTENDED, 0, 0, 0);
+  check_match(R"(\b)", "", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\<)", "", REG_EXTENDED, REG_NOMATCH);
+  check_match(R"(\>)", "", REG_EXTENDED, REG_NOMATCH);
+
+  // Buffer anchors \A / \` and \Z / \z / \' ignore embedded newlines even under
+  // REG_NEWLINE (unlike ^ and $).
+  check_match(R"(\Afoo)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, 0, 0, 3);
+  check_match(R"(\Afoo)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(\`foo)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\Z)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, 0, 4, 7);
+  check_match(R"(foo\Z)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\z)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\')", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\')", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, 0, 4, 7);
+
+  // Compound extended-anchor alternation/concatenation nullability and
+  // subgroup capture.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(\<([a-z]+)\>)", REG_EXTENDED),
+              0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[2] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "123 foo 456", 2, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(4));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(4));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(7));
+  }
+}

@@ -44,25 +44,6 @@ ErrorOr<ExprId> emit_char_lit(uint8_t c, int cflags, ExprPool &pool) {
   return pool.make_lit(c);
 }
 
-// Returns true for backslash escape sequences that represent boundary
-// assertions rather than escaped literal characters.
-constexpr bool is_unimplemented_ere_escape(char c) {
-  switch (c) {
-  case 'b':
-  case 'B':
-  case '<':
-  case '>':
-  case 'A':
-  case 'Z':
-  case 'z':
-  case '`':
-  case '\'':
-    return true;
-  default:
-    return false;
-  }
-}
-
 // Parses a single collating element [[.c.]] or equivalence class [[=c=]].
 constexpr ErrorOr<uint8_t> parse_coll_elem(cpp::string_view &rem) {
   LIBC_ASSERT(rem.starts_with("[.") || rem.starts_with("[="));
@@ -142,7 +123,7 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
       cpp::string_view name = rem.substr(0, delim_pos);
       rem.remove_prefix(delim_pos + 2);
       if (name == "<" || name == ">")
-        return Error(REG_BADPAT);
+        return Error(REG_ECTYPE);
       if (!add_posix_class(name, bs))
         return Error(REG_ECTYPE);
       if (rem.starts_with('-') && !rem.starts_with("-]"))
@@ -635,9 +616,28 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
         bs.reset('\n');
       return wrap_leaf(pool.make_byte_set(bs), pool, submatch);
     }
+    case 'b':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_WB), pool, submatch);
+    case 'B':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_NWB), pool, submatch);
+    case '<':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_BOW), pool, submatch);
+    case '>':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_EOW), pool, submatch);
+    case 'A':
+    case '`':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_BUF_BOL), pool, submatch);
+    case 'Z':
+    case 'z':
+    case '\'':
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_BUF_EOL), pool, submatch);
     default:
-      if (is_unimplemented_ere_escape(esc))
-        return Error(REG_BADPAT);
       return wrap_leaf(emit_char_lit(static_cast<uint8_t>(esc), cflags, pool),
                        pool, submatch);
     }
@@ -653,6 +653,16 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
     return wrap_leaf(pool.make_byte_set(bs), pool, submatch);
   }
   case '[':
+    if (rem.starts_with("[:<:]]")) {
+      rem.remove_prefix(6);
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_BOW), pool, submatch);
+    }
+    if (rem.starts_with("[:>:]]")) {
+      rem.remove_prefix(6);
+      can_repeat = false;
+      return wrap_leaf(pool.make_anchor(ANCHOR_EOW), pool, submatch);
+    }
     return wrap_leaf(parse_bracket_expr(rem, cflags, pool), pool, submatch);
   case '^':
     if (is_ere || frame.at_branch_start) {

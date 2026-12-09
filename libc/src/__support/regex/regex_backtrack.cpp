@@ -174,7 +174,7 @@ struct BtProg {
   uint32_t start = INVALID_PC;
   uint16_t backref_mask = 0;
   uint16_t num_memo_pcs = 0;
-  bool anchored_bol = false;
+  uint8_t bol_anchor_kind = ANCHOR_NONE;
 
   bool add_inst(const BtInst &inst, uint32_t &out_pc) {
     if (insts.len >= MAX_BT_INSTS)
@@ -252,29 +252,29 @@ static bool assign_preorder_ranks(const SubmatchTree &tree,
   return true;
 }
 
-// Returns true when every match of tree must begin with ANCHOR_BOL (allowing
-// non-REG_NEWLINE scans to stop after start == 0).
-static bool is_bol_anchored(const SubmatchTree &tree) {
+// Returns ANCHOR_BUF_BOL / ANCHOR_BOL when every match of tree must begin
+// with that start anchor, allowing scans to stop after start == 0.
+static uint8_t leading_bol_anchor(const SubmatchTree &tree) {
   SubmatchId cur = tree.root();
   for (size_t steps = 0; steps < tree.size(); ++steps) {
     const SubmatchNode &n = tree.get(cur);
     switch (n.kind) {
     case SubmatchKind::Anchor:
-      return (n.a & ANCHOR_BOL) != 0;
+      return static_cast<uint8_t>(n.a & (ANCHOR_BOL | ANCHOR_BUF_BOL));
     case SubmatchKind::Concat:
     case SubmatchKind::Group:
       cur = n.a;
       break;
     case SubmatchKind::Repeat:
       if (n.rep_min() == 0)
-        return false;
+        return ANCHOR_NONE;
       cur = n.a;
       break;
     default:
-      return false;
+      return ANCHOR_NONE;
     }
   }
-  return false;
+  return ANCHOR_NONE;
 }
 
 static bool emit_reset_inst(BtProg &prog, uint16_t g_first, uint16_t g_last,
@@ -379,7 +379,7 @@ static bool compile_backtrack_prog(const SubmatchTree &tree, BtProg &prog) {
   cpp::unique_ptr<uint16_t[]> ranks;
   if (!assign_preorder_ranks(tree, ranks))
     return false;
-  prog.anchored_bol = is_bol_anchored(tree);
+  prog.bol_anchor_kind = leading_bol_anchor(tree);
 
   BtInst match_inst{};
   match_inst.op = BtOp::Match;
@@ -1053,8 +1053,11 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
 
   const bool icase = (cflags & REG_ICASE) != 0;
   const uint32_t input_len = static_cast<uint32_t>(input.size());
-  const uint32_t max_start =
-      (st.prog.anchored_bol && !(cflags & REG_NEWLINE)) ? 0 : input_len;
+  const bool only_start_zero =
+      ((st.prog.bol_anchor_kind & ANCHOR_BUF_BOL) != 0) ||
+      (((st.prog.bol_anchor_kind & ANCHOR_BOL) != 0) &&
+       !(cflags & REG_NEWLINE));
+  const uint32_t max_start = only_start_zero ? 0 : input_len;
 
   // POSIX leftmost-longest: scan start positions S in ascending order and stop
   // at the first S that yields any match, maximizing E and submatches from S.

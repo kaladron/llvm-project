@@ -306,13 +306,6 @@ TEST(LlvmLibcRegexTest, UnimplementedSyntaxAndFlags) {
             REG_BADPAT);
   LIBC_NAMESPACE::regfree(&preg);
 
-  // Unimplemented word-boundary extensions return REG_BADPAT.
-  const char *const bad_patterns[] = {R"(\b)", "[[:<:]]", "[[:>:]]"};
-  for (const char *pat : bad_patterns) {
-    EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), REG_BADPAT);
-    LIBC_NAMESPACE::regfree(&preg);
-  }
-
   // Unsupported eflags in regexec return REG_BADPAT.
   ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", REG_EXTENDED), 0);
   scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });

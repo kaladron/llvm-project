@@ -328,18 +328,6 @@ TEST(LlvmLibcRegexMatcherTest, ParseEreEscapesAndErrors) {
     EXPECT_EQ(err.error(), REG_ESUBREG);
   }
 
-  const string_view bad_patterns[] = {
-      // Unimplemented word boundaries.
-      "[[:<:]]", "[[:>:]]",
-      // Unimplemented boundary assertions.
-      R"(\b)", R"(\B)", R"(\<)", R"(\>)", R"(\A)", R"(\Z)", R"(\z)", R"(\`)",
-      R"(\')"};
-  for (string_view bad : bad_patterns) {
-    ErrorOr<ExprId> err = parse_ere(bad, REG_EXTENDED, pool);
-    ASSERT_FALSE(err.has_value());
-    EXPECT_EQ(err.error(), REG_BADPAT);
-  }
-
   ErrorOr<ExprId> empty_pipe = parse_ere("|", REG_EXTENDED, pool);
   ASSERT_FALSE(empty_pipe.has_value());
   EXPECT_EQ(empty_pipe.error(), REG_BADPAT);
