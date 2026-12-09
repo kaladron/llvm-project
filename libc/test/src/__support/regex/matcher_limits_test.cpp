@@ -294,3 +294,37 @@ TEST(LlvmLibcRegexMatcherLimitsTest, MatchSpanDirectEdgeCases) {
   EXPECT_EQ(span.start, size_t(1));
   EXPECT_EQ(span.end, size_t(3));
 }
+
+TEST(LlvmLibcRegexMatcherLimitsTest, SharedDagDerivativeMemoization) {
+  // 64-level shared nullable diamond DAG has >2^64 tree paths across ~195
+  // unique pool nodes; without DerivMemo, stepping a single byte hangs.
+  {
+    ExprBuilder b;
+    ExprId dag = b.alt(EMPTY_STR_ID, b.lit('a'));
+    for (size_t i = 0; i < 64; ++i) {
+      const ExprId left = b.alt(dag, b.lit('b'));
+      const ExprId right = b.alt(dag, b.lit('c'));
+      dag = b.cat(left, right);
+    }
+    const ExprId pat = b.cat(dag, b.lit('z'));
+    EXPECT_EQ(match(b.raw(), pat, "x"), MatchResult::NoMatch);
+    EXPECT_EQ(match(b.raw(), pat, "z"), MatchResult::Match);
+    EXPECT_EQ(match(b.raw(), pat, "az"), MatchResult::Match);
+  }
+
+  // 36-level anchored diamond DAG testing cross-byte generation invalidation:
+  // at byte 0 (^ active), D_b(dag . b . c) == c is cached; at byte 1 (^
+  // inactive), D_b must return EmptySet rather than stale c.
+  {
+    ExprBuilder b;
+    ExprId dag = b.alt(b.anchor(ANCHOR_BOL), b.lit('a'));
+    for (size_t i = 0; i < 36; ++i) {
+      const ExprId left = b.alt(dag, b.lit('x'));
+      const ExprId right = b.alt(dag, b.lit('y'));
+      dag = b.cat(left, right);
+    }
+    const ExprId pat = b.cat(dag, b.cat(b.lit('b'), b.lit('c')));
+    EXPECT_EQ(match(b.raw(), pat, "bc"), MatchResult::Match);
+    EXPECT_EQ(match(b.raw(), pat, "bbc"), MatchResult::NoMatch);
+  }
+}

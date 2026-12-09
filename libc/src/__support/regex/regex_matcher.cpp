@@ -202,23 +202,104 @@ using DerivStack = FrameStack<DerivFrame, 8>;
 // (48 bytes); deeper nesting moves to the heap.
 using RevStack = FrameStack<RevFrame, 4>;
 
-// Computes D_c(root) iteratively in post-order.  stack is passed in so callers
-// looping over input bytes can reuse one heap buffer across steps instead of
-// reallocating on every byte.
-// TODO: A sub-expression that can be reached along several paths is still
-// stepped once per path instead of once per call.
+// Maximum number of AST nodes reachable in a frozen pool with reverse allowance
+// plus Gen-1 runtime headroom.
+constexpr size_t MAX_POOL_NODES =
+    ExprPool::MAX_NODE_LIMIT * 2 + ExprPool::RUNTIME_FLUSH_THRESHOLD;
+
+// Lazy, generation-tagged per-step memoisation table for derivative_impl()
+// (REG-02).  Stays unallocated (0 heap bytes) until a single derivative step
+// visits ACTIVATION_THRESHOLD compound nodes, then bounds worst-case step work
+// on shared DAGs to O(|DAG|) instead of O(2^depth).
+class DerivMemo {
+  struct Entry {
+    uint16_t gen = 0;
+    uint16_t val = 0;
+  };
+  static_assert(sizeof(Entry) == 4);
+  static_assert(MAX_POOL_NODES < UINT16_MAX,
+                "DerivMemo::Entry::val requires ExprIds to fit in uint16_t");
+
+  cpp::unique_ptr<Entry[]> entries;
+  uint32_t cap = 0;
+  uint16_t gen = 1;
+
+public:
+  static constexpr size_t ACTIVATION_THRESHOLD = 32;
+
+  DerivMemo() = default;
+  DerivMemo(DerivMemo &&) = delete;
+  DerivMemo &operator=(DerivMemo &&) = delete;
+
+  bool is_active() const { return cap > 0; }
+
+  void reset_for_step() {
+    if (cap == 0)
+      return;
+    ++gen;
+    if (LIBC_UNLIKELY(gen == 0)) {
+      for (uint32_t i = 0; i < cap; ++i)
+        entries[i] = Entry{};
+      gen = 1;
+    }
+  }
+
+  // Ensures entries covers [0 .. max_id].  Only called before any entry for
+  // the current step has been stored, so reallocating with zero-initialised
+  // entries discards only stale generations.
+  [[nodiscard]] bool ensure_capacity(ExprId max_id) {
+    const size_t need = static_cast<size_t>(max_id) + 1;
+    if (need <= cap)
+      return true;
+    LIBC_ASSERT(need <= MAX_POOL_NODES + 1);
+    const size_t new_cap = cpp::min(
+        (cap == 0) ? need : cpp::max(need, static_cast<size_t>(cap) * 2),
+        MAX_POOL_NODES + 1);
+    auto next = make_unique<Entry[]>(new_cap);
+    if (!next)
+      return false;
+    entries = next.take_unique();
+    cap = static_cast<uint32_t>(new_cap);
+    gen = 1;
+    return true;
+  }
+
+  ExprId lookup(ExprId id) const {
+    if (cap == 0)
+      return INVALID_EXPR_ID;
+    LIBC_ASSERT(id < cap && gen != 0);
+    const Entry e = entries[id];
+    return (e.gen == gen) ? static_cast<ExprId>(e.val) : INVALID_EXPR_ID;
+  }
+
+  void store(ExprId id, ExprId val) {
+    if (cap == 0)
+      return;
+    LIBC_ASSERT(id < cap && gen != 0 && val <= MAX_POOL_NODES);
+    entries[id] = {gen, static_cast<uint16_t>(val)};
+  }
+};
+
+// Computes D_c(root) iteratively in post-order.  stack and memo are passed in
+// so callers looping over input bytes reuse heap buffers across steps.
 ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
-                                uint8_t ctx_before, DerivStack &stack) {
+                                uint8_t ctx_before, DerivStack &stack,
+                                DerivMemo &memo) {
   if (!pool.is_valid_input(root))
     return Error(REG_BADPAT);
 
   // Reset len without freeing stack's heap buffer, discarding any frames left
   // by an earlier failed call.
   stack.clear();
+  memo.reset_for_step();
+  if (memo.is_active() && !memo.ensure_capacity(root))
+    return Error(REG_ESPACE);
+
+  size_t visited = 0;
   ExprId cur = root;
-  ExprId res = INVALID_EXPR_ID;
+  ExprId res = memo.lookup(cur);
   do {
-    // Walk down first children until we reach a leaf.
+    // Walk down first children until we reach a leaf or a memoised node.
     while (res == INVALID_EXPR_ID) {
       const Expr e = pool.get(cur);
       ExprId next_child = INVALID_EXPR_ID;
@@ -253,9 +334,14 @@ ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
         break;
       }
       if (next_child != INVALID_EXPR_ID) {
+        ++visited;
+        if (!memo.is_active() && visited == DerivMemo::ACTIVATION_THRESHOLD &&
+            !memo.ensure_capacity(root))
+          return Error(REG_ESPACE);
         if (!stack.push(DerivFrame(cur)))
           return Error(REG_ESPACE);
         cur = next_child;
+        res = memo.lookup(cur);
       }
     }
 
@@ -287,7 +373,7 @@ ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
             LIBC_ASSERT(*lhs != INVALID_EXPR_ID);
             frame.d_left = *lhs;
             cur = pe.bin.right;
-            res = INVALID_EXPR_ID;
+            res = memo.lookup(cur);
             continue;
           }
           res = *lhs;
@@ -297,7 +383,7 @@ ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
           // Sum Rule: D_c(L | R) = D_c(L) | D_c(R)
           frame.d_left = res;
           cur = pe.bin.right;
-          res = INVALID_EXPR_ID;
+          res = memo.lookup(cur);
           continue;
         case ExprKind::Star: {
           // Kleene Rule: D_c(R*) = D_c(R) . R*
@@ -342,6 +428,7 @@ ErrorOr<ExprId> derivative_impl(ExprId root, uint8_t c, ExprPool &pool,
           __builtin_unreachable();
         }
       }
+      memo.store(frame.id, res);
       stack.pop();
     }
   } while (res == INVALID_EXPR_ID);
@@ -383,11 +470,12 @@ constexpr size_t MAX_GENERATION_FLUSHES = 2;
 struct MatchCtx {
   ExprPool &pool;
   cpp::string_view input;
+  DerivStack &stack;
+  DerivMemo &memo;
+  DFACache *dfa_cache = nullptr;
   int cflags;
   int eflags;
-  DerivStack &stack;
-  DFACache *dfa_cache = nullptr;
-  size_t flushes = 0;
+  uint8_t flushes = 0;
 };
 
 // Handles a REG_ESPACE error from derivative_impl() or make_alt().  On an
@@ -540,7 +628,8 @@ DFACache *ensure_dfa_cache(RegexInternal &internal) {
 FastMatchStatus derivative_with_flush(MatchCtx &mc, ExprId &state, uint8_t c,
                                       uint8_t ctx, ExprId &out) {
   while (true) {
-    ErrorOr<ExprId> d = derivative_impl(state, c, mc.pool, ctx, mc.stack);
+    ErrorOr<ExprId> d =
+        derivative_impl(state, c, mc.pool, ctx, mc.stack, mc.memo);
     if (d.has_value()) {
       out = *d;
       return FastMatchStatus::Match;
@@ -1878,7 +1967,8 @@ MatchResult fast_status_to_result(FastMatchStatus st) {
 ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
                            uint8_t ctx_before) {
   DerivStack stack;
-  return derivative_impl(id, c, pool, ctx_before, stack);
+  DerivMemo memo;
+  return derivative_impl(id, c, pool, ctx_before, stack, memo);
 }
 
 ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
@@ -2201,7 +2291,8 @@ FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
                            cpp::string_view input, int cflags, int eflags,
                            DFACache *dfa_cache) {
   DerivStack stack;
-  MatchCtx mc{pool, input, cflags, eflags, stack, dfa_cache, 0};
+  DerivMemo memo;
+  MatchCtx mc{pool, input, stack, memo, dfa_cache, cflags, eflags, 0};
   return find_first_match_end(mc, pattern, /*need_active_state=*/false).status;
 }
 
@@ -2211,8 +2302,10 @@ FastMatchStatus match_fast(RegexInternal &internal, cpp::string_view input,
                     eflags, ensure_dfa_cache(internal));
 }
 
-MatchResult match_antimirov(const ExprPool &pool, const ExprId pattern,
-                            cpp::string_view input, int cflags, int eflags) {
+LIBC_NOINLINE MatchResult match_antimirov(const ExprPool &pool,
+                                          const ExprId pattern,
+                                          cpp::string_view input, int cflags,
+                                          int eflags) {
   if (pattern == EMPTY_SET_ID || pattern == INVALID_EXPR_ID)
     return MatchResult::NoMatch;
   LIBC_ASSERT(pool.is_frozen());
@@ -2249,7 +2342,8 @@ FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
   LIBC_ASSERT(pool.is_valid_input(reversed_pattern));
 
   DerivStack stack;
-  MatchCtx mc{pool, input, cflags, eflags, stack, dfa_cache, 0};
+  DerivMemo memo;
+  MatchCtx mc{pool, input, stack, memo, dfa_cache, cflags, eflags, 0};
   const FirstMatchEnd first =
       find_first_match_end(mc, pattern, /*need_active_state=*/true);
   if (first.status != FastMatchStatus::Match)
@@ -2284,10 +2378,9 @@ FastMatchStatus match_span_fast(RegexInternal &internal, cpp::string_view input,
                          ensure_dfa_cache(internal));
 }
 
-MatchResult match_span_antimirov(const ExprPool &pool, const ExprId pattern,
-                                 const ExprId reversed_pattern,
-                                 cpp::string_view input, MatchSpan &span,
-                                 int cflags, int eflags) {
+LIBC_NOINLINE MatchResult match_span_antimirov(
+    const ExprPool &pool, const ExprId pattern, const ExprId reversed_pattern,
+    cpp::string_view input, MatchSpan &span, int cflags, int eflags) {
   if (pattern == EMPTY_SET_ID || pattern == INVALID_EXPR_ID)
     return MatchResult::NoMatch;
   LIBC_ASSERT(pool.is_frozen());

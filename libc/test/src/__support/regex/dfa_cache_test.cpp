@@ -16,6 +16,7 @@
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/error_or.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
@@ -211,6 +212,70 @@ TEST(LlvmLibcRegexDfaCacheTest, AnchoredUniversalStarAndFlushCoherence) {
           MatchResult::Match);
       EXPECT_EQ(sp.start, size_t(1));
       EXPECT_EQ(sp.end, size_t(14));
+    }
+  }
+}
+
+TEST(LlvmLibcRegexDfaCacheTest, AntimirovBitVecAndAnchorEdgeCases) {
+  struct Case {
+    string_view pat;
+    string_view in;
+    int cflags;
+    bool expect_match;
+    size_t exp_so;
+    size_t exp_eo;
+  };
+  LIBC_CONSTINIT static char buf[260]{};
+  for (size_t i = 0; i < 258; ++i)
+    buf[i] = 'a';
+  buf[258] = '\0';
+
+  const Case cases[] = {
+      {"^a{63}$", string_view(buf, 63), REG_EXTENDED, true, 0, 63},
+      {"^a{63}$", string_view(buf, 64), REG_EXTENDED, false, 0, 0},
+      {"^a{64}$", string_view(buf, 64), REG_EXTENDED, true, 0, 64},
+      {"^a{64}$", string_view(buf, 63), REG_EXTENDED, false, 0, 0},
+      {"^a{255}$", string_view(buf, 255), REG_EXTENDED, true, 0, 255},
+      {"^a{255}$", string_view(buf, 254), REG_EXTENDED, false, 0, 0},
+      {"^a{255}$", string_view(buf, 256), REG_EXTENDED, false, 0, 0},
+      {"a{3,}", "zzaaaaaz", REG_EXTENDED, true, 2, 7},
+      {"a{3,}", "zzaaz", REG_EXTENDED, false, 0, 0},
+      {"a{0,3}b", "zzbzz", REG_EXTENDED, true, 2, 3},
+      {"a{0,3}b", "zaaaabz", REG_EXTENDED, true, 2, 6},
+      {"(a{2,3})*b", "zzaaaaab", REG_EXTENDED, true, 2, 8},
+      {"(a{0,2}b?)*", "aab", REG_EXTENDED, true, 0, 3},
+      {R"(\bfoo\b)", "afoo foo bar", REG_EXTENDED, true, 5, 8},
+      {R"(\b)", "  abc", REG_EXTENDED, true, 2, 2},
+      {"^bar$", "foo\nbar\nbaz", REG_EXTENDED | REG_NEWLINE, true, 4, 7},
+  };
+  constexpr size_t N = sizeof(cases) / sizeof(cases[0]);
+  ExprPool pool;
+  ExprId roots[N]{};
+  ExprId revs[N]{};
+  for (size_t i = 0; i < N; ++i) {
+    ErrorOr<ExprId> r =
+        LIBC_NAMESPACE::regex::parse_ere(cases[i].pat, cases[i].cflags, pool);
+    ASSERT_TRUE(r.has_value());
+    ErrorOr<ExprId> rv = LIBC_NAMESPACE::regex::reverse_expr(*r, pool);
+    ASSERT_TRUE(rv.has_value());
+    roots[i] = *r;
+    revs[i] = *rv;
+  }
+  ASSERT_TRUE(pool.freeze_compile_generation());
+
+  for (size_t i = 0; i < N; ++i) {
+    const MatchResult exp =
+        cases[i].expect_match ? MatchResult::Match : MatchResult::NoMatch;
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_antimirov(
+                  pool, roots[i], cases[i].in, cases[i].cflags),
+              exp);
+    MatchSpan sp{};
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span_antimirov(
+                  pool, roots[i], revs[i], cases[i].in, sp, cases[i].cflags),
+              exp);
+    if (cases[i].expect_match) {
+      EXPECT_EQ(sp.start, cases[i].exp_so);
+      EXPECT_EQ(sp.end, cases[i].exp_eo);
     }
   }
 }

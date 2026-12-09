@@ -12,6 +12,7 @@ add_libc_test(
     libc.hdr.types.size_t
     libc.src.__support.CPP.string_view
     libc.src.__support.error_or
+    libc.src.__support.macros.attributes
     libc.src.__support.regex.regex_dfa_cache
     libc.src.__support.regex.regex_expr_pool
     libc.src.__support.regex.regex_internal
