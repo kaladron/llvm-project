@@ -337,21 +337,39 @@ constexpr uint16_t scale_exp(uint16_t base, uint16_t factor) {
 ErrorOr<ExprId> ExprPool::make_star(ExprId body) {
   if (!is_valid_input(body))
     return Error(REG_BADPAT);
+
+  // Unwrap Kleene-equivalent wrappers to a fixed point:
+  //   (R{m,n})*       -> R*  iff m <= 1
+  //   (ε | X)*        -> X*
+  //   (R · R*)*       -> R*
+  //   (R* · R)*       -> R*
+  Expr be = get(body);
+  while (true) {
+    if (be.kind == ExprKind::Repeat && be.rep.min <= 1) {
+      body = be.rep.body;
+    } else if (be.kind == ExprKind::Alt && be.bin.left == EMPTY_STR_ID) {
+      body = be.bin.right;
+    } else if (be.kind == ExprKind::Concat) {
+      const Expr re = get(be.bin.right);
+      const Expr le = get(be.bin.left);
+      if (re.kind == ExprKind::Star && re.body == be.bin.left)
+        body = be.bin.left;
+      else if (le.kind == ExprKind::Star && le.body == be.bin.right)
+        body = be.bin.right;
+      else
+        break;
+    } else {
+      break;
+    }
+    be = get(body);
+  }
   // Ø* = ε and ε* = ε
   if (body == EMPTY_SET_ID || body == EMPTY_STR_ID)
     return empty_str();
-
-  // Unwrap nested repeats with min <= 1: (R{m,n})* = R* iff m <= 1 (since
-  // R^1 is in R{m,n} iff m <= 1, whereas (a{2,3})* excludes "a").
-  Expr be = get(body);
-  while (be.kind == ExprKind::Repeat && be.rep.min <= 1) {
-    body = be.rep.body;
-    be = get(body);
-  }
   // (R*)* = R*
   if (be.kind == ExprKind::Star)
     return body;
-  return intern(Expr::make_star(body, be.has_repeat, be.rep_expansion));
+  return intern(Expr::make_star(body, be.rep_expansion));
 }
 
 ErrorOr<ExprId> ExprPool::make_repeat(ExprId body, uint16_t min, uint16_t max) {
@@ -378,18 +396,23 @@ ErrorOr<ExprId> ExprPool::make_repeat(ExprId body, uint16_t min, uint16_t max) {
                                   scale_exp(be.rep_expansion, factor)));
 }
 
-// Interns a Concat(l, r) node with propagated nullability and repeat metadata.
+// Interns a Concat(l, r) node with propagated nullability and coalescing
+// metadata, collapsing adjacent identical stars (R* · R* -> R* and
+// R* · (R* · T) -> R* · T).
 ErrorOr<ExprId> ExprPool::intern_concat_node(ExprId l, ExprId r) {
   const Expr le = get(l);
   const Expr re = get(r);
+  if (le.kind == ExprKind::Star &&
+      (l == r || (re.kind == ExprKind::Concat && l == re.bin.left)))
+    return r;
   return intern(Expr::make_concat(
       l, r, static_cast<uint8_t>(le.nullable_mask & re.nullable_mask),
-      le.has_repeat || re.has_repeat,
+      le.can_coalesce || re.can_coalesce,
       cpp::max(le.rep_expansion, re.rep_expansion)));
 }
 
 // Interns a canonical right-associated, strictly sorted Alt(l, r) node with
-// propagated nullability and repeat metadata.
+// propagated nullability and coalescing metadata.
 ErrorOr<ExprId> ExprPool::intern_alt_node(ExprId l, ExprId r) {
   const Expr le = get(l);
   const Expr re = get(r);
@@ -398,7 +421,7 @@ ErrorOr<ExprId> ExprPool::intern_alt_node(ExprId l, ExprId r) {
   LIBC_ASSERT(l < ((re.kind == ExprKind::Alt) ? re.bin.left : r));
   return intern(Expr::make_alt(
       l, r, static_cast<uint8_t>(le.nullable_mask | re.nullable_mask),
-      le.has_repeat || re.has_repeat,
+      le.can_coalesce || re.can_coalesce,
       cpp::max(le.rep_expansion, re.rep_expansion)));
 }
 
@@ -468,20 +491,57 @@ namespace {
 
 ErrorOr<ExprId> coalesce_repeat_leaves(ExprId a, ExprId b, ExprPool &pool);
 
-// Coalesces R{m1,n1} | R{m2,n2} (and shared-prefix/shared-suffix Concat nodes)
-// when their repetition intervals overlap or are adjacent.  Returns
-// INVALID_EXPR_ID when the pair cannot be coalesced.
-ErrorOr<ExprId> coalesce_repeat_pair(ExprId a, ExprId b, ExprPool &pool) {
+// Returns true iff container == P_1 · ... · P_k · sub · S? where every leading
+// factor P_i and optional trailing factor S are unconditionally nullable
+// (nullable_mask == NULLABLE_ALWAYS), so L(sub) <= L(container) in every anchor
+// context.
+bool nullable_concat_subsumes(ExprId container, ExprId sub,
+                              const ExprPool &pool) {
+  ExprId cur = container;
+  while (cur != sub) {
+    const Expr ce = pool.get(cur);
+    if (ce.kind != ExprKind::Concat)
+      return false;
+    if (ce.bin.left == sub &&
+        pool.get(ce.bin.right).nullable_mask == NULLABLE_ALWAYS)
+      return true;
+    if (pool.get(ce.bin.left).nullable_mask != NULLABLE_ALWAYS)
+      return false;
+    cur = ce.bin.right;
+  }
+  return true;
+}
+
+// Coalesces and subsumes compatible branch pairs in make_alt:
+//   - EmptyStr stripping: ε | X -> X when X.nullable_mask == NULLABLE_ALWAYS
+//   - AltSub subsumption: R | P·R -> P·R and R | R·S -> R·S for unconditionally
+//     nullable P or S (collapsing (a?)^N b derivative growth from O(N^2) to
+//     O(N))
+//   - Star / Repeat interval coalescing: R | R* -> R*, R{m1,n1} | R{m2,n2} ->
+//     R{min,max}, and shared-prefix / shared-suffix Concat wrappers.
+// Returns INVALID_EXPR_ID when the pair cannot be coalesced.
+ErrorOr<ExprId> coalesce_alt_pair(ExprId a, ExprId b, ExprPool &pool) {
   if (a == b)
     return INVALID_EXPR_ID;
 
-  // Scan past matching left Concat prefixes (A · X) | (A · Y) -> A · (X | Y)
-  // without allocating; collect prefixes only if the suffixes coalesce.
-  const ExprId orig_a = a;
-  size_t prefix_depth = 0;
   Expr ae = pool.get(a);
   Expr be = pool.get(b);
-  while ((ae.has_repeat || be.has_repeat) && ae.kind == ExprKind::Concat &&
+  if (!ae.can_coalesce && !be.can_coalesce)
+    return INVALID_EXPR_ID;
+
+  // Redundant EmptyStr stripping for unconditionally-nullable branches.
+  if (a == EMPTY_STR_ID && be.nullable_mask == NULLABLE_ALWAYS)
+    return b;
+  if (b == EMPTY_STR_ID && ae.nullable_mask == NULLABLE_ALWAYS)
+    return a;
+
+  // Scan past matching left Concat prefixes (A · X) | (A · Y) -> A · (X | Y)
+  // without allocating; collect prefixes only if the suffixes coalesce into a
+  // new node.
+  const ExprId orig_a = a;
+  const ExprId orig_b = b;
+  size_t prefix_depth = 0;
+  while ((ae.can_coalesce || be.can_coalesce) && ae.kind == ExprKind::Concat &&
          be.kind == ExprKind::Concat && ae.bin.left == be.bin.left) {
     // Hash-consing guarantees distinct right children when a != b.
     LIBC_ASSERT(ae.bin.right != be.bin.right);
@@ -491,8 +551,16 @@ ErrorOr<ExprId> coalesce_repeat_pair(ExprId a, ExprId b, ExprPool &pool) {
     ae = pool.get(a);
     be = pool.get(b);
   }
-  if (!ae.has_repeat && !be.has_repeat)
+  if (!ae.can_coalesce && !be.can_coalesce)
     return INVALID_EXPR_ID;
+
+  // AltSub: R | (P · R) -> P · R and R | (R · S) -> R · S when P / S are
+  // unconditionally nullable.  Returns orig_a / orig_b directly with zero
+  // allocations even when prefix_depth > 0.
+  if (nullable_concat_subsumes(a, b, pool))
+    return orig_a;
+  if (nullable_concat_subsumes(b, a, pool))
+    return orig_b;
 
   auto merge_with_suffix = [&](ExprId lhs, ExprId rhs,
                                ExprId suffix) -> ErrorOr<ExprId> {
@@ -516,7 +584,7 @@ ErrorOr<ExprId> coalesce_repeat_pair(ExprId a, ExprId b, ExprPool &pool) {
   //   (X · S) | (Y · S) -> (X | Y) · S  (e.g. a{2,3}·b | a{4,5}·b -> a{2,5}·b)
   //   (X · S) | S       -> (X | ε) · S  (e.g. a{1,3}·b | b -> a{0,3}·b)
   //   (P · X) | P       -> P · (X | ε)  (e.g. b·a{1,3} | b -> b·a{0,3})
-  //   X | Y             -> R{m,n}       (direct leaf intervals)
+  //   X | Y             -> R{m,n} / R*  (direct leaf intervals)
   ErrorOr<ExprId> merged = INVALID_EXPR_ID;
   if (ae.kind == ExprKind::Concat && be.kind == ExprKind::Concat &&
       ae.bin.right == be.bin.right)
@@ -562,6 +630,12 @@ ErrorOr<ExprId> coalesce_repeat_leaves(ExprId a, ExprId b, ExprPool &pool) {
   LIBC_ASSERT(a != b);
   const Expr ae = pool.get(a);
   const Expr be = pool.get(b);
+  // Direct Star absorption: R | Star(R) -> Star(R) (also handles
+  // Repeat(x, 2, 3) | Star(Repeat(x, 2, 3)) symmetrically).
+  if (ae.kind == ExprKind::Star && ae.body == b)
+    return a;
+  if (be.kind == ExprKind::Star && be.body == a)
+    return b;
   if (ae.kind != ExprKind::Repeat && be.kind != ExprKind::Repeat)
     return INVALID_EXPR_ID;
   // When b is Repeat(a, ...) and a is itself a Repeat, pick body = a so
@@ -605,10 +679,10 @@ ErrorOr<ExprId> coalesce_repeat_leaves(ExprId a, ExprId b, ExprPool &pool) {
 }
 
 // Attempts to coalesce `candidate` into `acc_item`, updating `acc_item` when
-// their repetition intervals overlap or are adjacent.
+// they coalesce or one subsumes the other.
 ErrorOr<bool> try_coalesce_into(ExprId &acc_item, ExprId candidate,
                                 ExprPool &pool) {
-  ErrorOr<ExprId> c = coalesce_repeat_pair(acc_item, candidate, pool);
+  ErrorOr<ExprId> c = coalesce_alt_pair(acc_item, candidate, pool);
   if (!c.has_value())
     return Error(c.error());
   if (*c == INVALID_EXPR_ID)
@@ -705,8 +779,8 @@ ErrorOr<ExprId> ExprPool::coalesce_into_spine(ExprId item, ExprId spine) {
     // only when a merge hits so non-coalescing scans allocate nothing.
     ExprId scan = tail;
     while (scan != EMPTY_SET_ID) {
-      // Alt::has_repeat summarizes the entire remaining sub-spine.
-      if (!get(acc_item).has_repeat && !get(scan).has_repeat)
+      // Alt::can_coalesce summarizes the entire remaining sub-spine.
+      if (!get(acc_item).can_coalesce && !get(scan).can_coalesce)
         break;
       ExprId next_scan = scan;
       const ExprId head = pop_alt_head(next_scan, *this);
@@ -766,7 +840,7 @@ ErrorOr<ExprId> ExprPool::insert_into_spine(ExprId item, ExprId spine) {
 
   // Base case: combine two non-Alt branches directly.
   if (se.kind != ExprKind::Alt) {
-    if (ie.has_repeat || se.has_repeat) {
+    if (ie.can_coalesce || se.can_coalesce) {
       ErrorOr<bool> merged = try_coalesce_into(item, spine, *this);
       if (!merged.has_value())
         return Error(merged.error());
@@ -778,8 +852,9 @@ ErrorOr<ExprId> ExprPool::insert_into_spine(ExprId item, ExprId spine) {
     return intern_alt_node(item, spine);
   }
 
-  // Fast path: no Repeat nodes anywhere, so only sorted insertion is needed.
-  if (!ie.has_repeat && !se.has_repeat)
+  // Fast path: no coalescible nodes anywhere, so only sorted insertion is
+  // needed.
+  if (!ie.can_coalesce && !se.can_coalesce)
     return insert_sorted_no_coalesce(item, spine);
 
   return coalesce_into_spine(item, spine);
@@ -796,9 +871,15 @@ ErrorOr<ExprId> ExprPool::make_alt(ExprId l, ExprId r) {
     return (l == EMPTY_SET_ID) ? r : l;
   }
 
-  // Single-branch fast paths: insert a non-Alt node into a spine (or leaf).
   const Expr le = get(l);
   const Expr re = get(r);
+  // O(1) EmptyStr stripping when the other branch is unconditionally nullable.
+  if (l == EMPTY_STR_ID && re.nullable_mask == NULLABLE_ALWAYS)
+    return r;
+  if (r == EMPTY_STR_ID && le.nullable_mask == NULLABLE_ALWAYS)
+    return l;
+
+  // Single-branch fast paths: insert a non-Alt node into a spine (or leaf).
   if (le.kind != ExprKind::Alt)
     return insert_into_spine(l, r);
   if (re.kind != ExprKind::Alt)
@@ -808,17 +889,17 @@ ErrorOr<ExprId> ExprPool::make_alt(ExprId l, ExprId r) {
   // ExprId order so multi-way alternations canonicalize to a single
   // deduplicated tree, preserve make_alt(l, r) == make_alt(r, l), and keep
   // derivative state spaces under '*' and '{m,n}' finite.
-  const bool any_repeat = le.has_repeat || re.has_repeat;
+  const bool any_coalesce = le.can_coalesce || re.can_coalesce;
   ReverseExprIdStack merged;
   ExprId cur_l = l;
   ExprId cur_r = r;
   while (cur_l != cur_r && cur_l != EMPTY_SET_ID && cur_r != EMPTY_SET_ID) {
-    // When Repeat nodes are present, stop as soon as either side reaches its
-    // final non-Alt leaf so insert_into_spine(leaf, other_spine) can bridge
-    // cross-spine intervals (e.g. a{2,5} bridges a and a* in (a|a*)|(ε|a{2,5})
-    // -> ε|a*).  Because both inputs start as Alt spines and Alt::right is
-    // never EMPTY_SET_ID, both cur_l and cur_r remain non-empty on exit.
-    if (any_repeat &&
+    // When coalescible nodes are present, stop as soon as either side reaches
+    // its final non-Alt leaf so insert_into_spine(leaf, other_spine) can bridge
+    // cross-spine intervals and subsumptions symmetrically.  Because both
+    // inputs start as Alt spines and Alt::right is never EMPTY_SET_ID, both
+    // cur_l and cur_r remain non-empty on exit.
+    if (any_coalesce &&
         (get(cur_l).kind != ExprKind::Alt || get(cur_r).kind != ExprKind::Alt))
       break;
     ExprId next_l = cur_l;
@@ -833,18 +914,18 @@ ErrorOr<ExprId> ExprPool::make_alt(ExprId l, ExprId r) {
       cur_r = next_r;
   }
 
-  // Without Repeat nodes, the loop exits only on exhaustion or a shared tail;
-  // fold the merged sorted heads onto whichever tail remains:
+  // Without coalescible nodes, the loop exits only on exhaustion or a shared
+  // tail; fold the merged sorted heads onto whichever tail remains:
   // (a | c) | (b | c | d) -> a | b | c | d.
-  if (!any_repeat) {
+  if (!any_coalesce) {
     LIBC_ASSERT(cur_l == cur_r || cur_l == EMPTY_SET_ID ||
                 cur_r == EMPTY_SET_ID);
     return fold_alt_right(merged, (cur_l != EMPTY_SET_ID) ? cur_l : cur_r);
   }
 
-  // With Repeat nodes, seed acc with insert_into_spine(leaf, other_spine) and
-  // fold merged right-to-left (LIFO) so cross-spine intervals coalesce
-  // symmetrically: (a | a*) | (ε | a{2,5}) -> ε | a*.
+  // With coalescible nodes, seed acc with insert_into_spine(leaf, other_spine)
+  // and fold merged right-to-left (LIFO) so cross-spine intervals and
+  // subsumptions resolve symmetrically.
   LIBC_ASSERT(cur_l != EMPTY_SET_ID && cur_r != EMPTY_SET_ID);
   ErrorOr<ExprId> acc = cur_l;
   if (cur_l != cur_r) {

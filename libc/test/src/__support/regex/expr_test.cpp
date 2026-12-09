@@ -228,10 +228,8 @@ TEST(LlvmLibcRegexExprTest, AlgebraicIdentitiesAltAndStar) {
   const ExprId star_a = b.star(lit_a);
   EXPECT_EQ(b.star(star_a), star_a);
   EXPECT_TRUE(b.is_nullable(star_a));
-  EXPECT_TRUE(Expr::make_star(lit_a, false, 1) ==
-              Expr::make_star(lit_a, false, 1));
-  EXPECT_FALSE(Expr::make_star(lit_a, false, 1) ==
-               Expr::make_star(lit_b, false, 1));
+  EXPECT_TRUE(Expr::make_star(lit_a, 1) == Expr::make_star(lit_a, 1));
+  EXPECT_FALSE(Expr::make_star(lit_a, 1) == Expr::make_star(lit_b, 1));
 
   // Repeat identities and interval coalescing in make_alt.
   const ExprId plus_a = b.rep(lit_a, 1, REPEAT_INF);
@@ -532,13 +530,13 @@ TEST(LlvmLibcRegexExprTest, TwoSpineAltMergeSpillAndCommutativity) {
 
   // Cross-spine Repeat merges that break commutativity if one spine is
   // flattened asymmetrically into the other:
-  //   (a | a*) | (ε | a{2,5})      -> ε | a*
+  //   (a | a*) | (ε | a{2,5})      -> a*
   //   (ε | a)  | (b{1,2} | a{1,2}) commutes in both orders
   const ExprId a_or_star = b.alt(b.lit('a'), b.star('a'));
   const ExprId eps_or_a25 = b.alt(EMPTY_STR_ID, b.rep('a', 2, 5));
-  const ExprId eps_or_star = b.alt(EMPTY_STR_ID, b.star('a'));
-  EXPECT_EQ(b.alt(a_or_star, eps_or_a25), eps_or_star);
-  EXPECT_EQ(b.alt(eps_or_a25, a_or_star), eps_or_star);
+  EXPECT_EQ(a_or_star, b.star('a'));
+  EXPECT_EQ(b.alt(a_or_star, eps_or_a25), b.star('a'));
+  EXPECT_EQ(b.alt(eps_or_a25, a_or_star), b.star('a'));
 
   const ExprId eps_or_a = b.alt(EMPTY_STR_ID, b.lit('a'));
   const ExprId b12_or_a12 = b.alt(b.rep('b', 1, 2), b.rep('a', 1, 2));
@@ -572,13 +570,13 @@ TEST(LlvmLibcRegexExprTest, AltCoalesceCascadesBetweenKeptAndTail) {
   EXPECT_EQ(b.alt(b.rep('a', 2, 2), star_spine),
             b.cat(b.rep('b', 0, 2), b.star('a')));
 
-  // Absorbing earlier ε widens a{1,3} -> a{0,3}, unlocking nested
-  // (a{0,3}){2,3}:
-  //   a{2,3} | (ε | a | (a{0,3}){2,3}) -> (a{0,3}){1,3}.
-  const ExprId a_0_3 = b.rep('a', 0, 3);
+  // Absorbing earlier a from kept widens a{2,3} -> a{1,3}, unlocking later
+  // nested (a{1,3}){2,3}:
+  //   a{3,3} | (a | a{2,2} | (a{1,3}){2,3}) -> (a{1,3}){1,3}.
+  const ExprId a_1_3 = b.rep('a', 1, 3);
   const ExprId nested_spine =
-      b.alt(EMPTY_STR_ID, b.lit('a'), b.rep(a_0_3, 2, 3));
-  EXPECT_EQ(b.alt(b.rep('a', 2, 3), nested_spine), b.rep(a_0_3, 1, 3));
+      b.alt(b.lit('a'), b.rep('a', 2, 2), b.rep(a_1_3, 2, 3));
+  EXPECT_EQ(b.alt(b.rep('a', 3, 3), nested_spine), b.rep(a_1_3, 1, 3));
 
   // Preserving an unrelated middle branch m while bridging z{1,2} and z{5,6}:
   //   (z{1,2} | m | z{5,6}) | z{3,4} -> m | z{1,6}.
@@ -654,4 +652,82 @@ TEST(LlvmLibcRegexExprTest, AltCoalescedBranchPlacement) {
   const ExprId p03_2_inf = b.rep(p_0_3, 2, REPEAT_INF);
   ASSERT_LT(star_p, p03_2_inf);
   EXPECT_EQ(b.alt(b.rep(p_0_3, 0, 1), b.alt(star_p, p03_2_inf)), star_p);
+}
+
+TEST(LlvmLibcRegexExprTest, KleeneAndNullableSubsumption) {
+  ExprBuilder b;
+  const ExprId a = b.lit('a');
+  const ExprId c = b.lit('c');
+  const ExprId star_a = b.star(a);
+  const ExprId opt_a = b.alt(EMPTY_STR_ID, a);
+  const ExprId opt_c = b.alt(EMPTY_STR_ID, c);
+  const ExprId a_1_2 = b.rep(a, 1, 2);
+
+  // Star absorption and 3-way associativity:
+  //   a | a* == a* | a == a*
+  //   (a | a{1,2}) | a* == a | (a{1,2} | a*) == a*
+  EXPECT_EQ(b.alt(a, star_a), star_a);
+  EXPECT_EQ(b.alt(star_a, a), star_a);
+  EXPECT_EQ(b.alt(b.alt(a, a_1_2), star_a), star_a);
+  EXPECT_EQ(b.alt(a, b.alt(a_1_2, star_a)), star_a);
+  EXPECT_EQ(b.alt(b.cat(a, c), b.cat(star_a, c)), b.cat(star_a, c));
+  EXPECT_EQ(b.alt(b.cat(star_a, c), b.cat(a, c)), b.cat(star_a, c));
+  EXPECT_EQ(b.alt(b.cat(c, a), b.cat(c, star_a)), b.cat(c, star_a));
+  EXPECT_EQ(b.alt(b.cat(c, star_a), b.cat(c, a)), b.cat(c, star_a));
+
+  // Redundant EmptyStr stripping for unconditionally-nullable branches, while
+  // preserving anchored branches (EmptyStr | $ != $) and (ε | a) | (ε | c).
+  EXPECT_EQ(b.alt(EMPTY_STR_ID, star_a), star_a);
+  EXPECT_EQ(b.alt(star_a, EMPTY_STR_ID), star_a);
+  EXPECT_EQ(b.alt(EMPTY_STR_ID, b.alt(c, star_a)), b.alt(c, star_a));
+  EXPECT_EQ(b.alt(b.alt(EMPTY_STR_ID, c), star_a), b.alt(c, star_a));
+  EXPECT_EQ(b.alt(EMPTY_STR_ID, b.cat(opt_a, opt_c)), b.cat(opt_a, opt_c));
+  const ExprId eol = b.anchor(ANCHOR_EOL);
+  const ExprId opt_eol = b.alt(EMPTY_STR_ID, eol);
+  EXPECT_NE(opt_eol, eol);
+  EXPECT_TRUE(b.is_nullable(opt_eol, ANCHOR_NONE));
+  EXPECT_FALSE(b.is_nullable(eol, ANCHOR_NONE));
+  const ExprId opt_a_or_c = b.alt(opt_a, opt_c);
+  EXPECT_TRUE(b.is_nullable(opt_a_or_c, ANCHOR_NONE));
+  EXPECT_EQ(b.verify_alt_spine(opt_a_or_c), size_t(3));
+
+  // Kleene star idempotence closure in make_star and make_concat:
+  //   (a?)* == a*, (a · a*)* == a*, (a* · a)* == a*, (a+)* == a*,
+  //   a* · a* == a*, a* · (a* · c) == a* · c.
+  EXPECT_EQ(b.star(opt_a), star_a);
+  EXPECT_EQ(b.star(b.cat(a, star_a)), star_a);
+  EXPECT_EQ(b.star(b.cat(star_a, a)), star_a);
+  EXPECT_EQ(b.star(b.rep(a, 1, REPEAT_INF)), star_a);
+  EXPECT_EQ(b.cat(star_a, star_a), star_a);
+  EXPECT_EQ(b.cat(star_a, b.cat(star_a, c)), b.cat(star_a, c));
+  EXPECT_EQ(b.cat(b.cat(star_a, star_a), c), b.cat(star_a, c));
+
+  // AltSub nullable-prefix and nullable-suffix subsumption, preserving
+  // anchored prefixes (^ · c | c != ^ · c).
+  const ExprId opt_a_c = b.cat(opt_a, c);
+  EXPECT_EQ(b.alt(c, opt_a_c), opt_a_c);
+  EXPECT_EQ(b.alt(opt_a_c, c), opt_a_c);
+  const ExprId c_opt_a = b.cat(c, opt_a);
+  EXPECT_EQ(b.alt(c, c_opt_a), c_opt_a);
+  EXPECT_EQ(b.alt(c_opt_a, c), c_opt_a);
+  const ExprId two_opt_c = b.cat(opt_a, b.cat(opt_c, b.lit('d')));
+  EXPECT_EQ(b.alt(b.lit('d'), two_opt_c), two_opt_c);
+  const ExprId bol_c = b.cat(b.anchor(ANCHOR_BOL), c);
+  EXPECT_NE(b.alt(c, bol_c), bol_c);
+
+  // (a?)^20 · b: AltSub collapses alternating tails E_{k-1} | E_{k-2} ->
+  // E_{k-1} in O(N) total pool nodes instead of O(N^2) (previously 444 nodes).
+  ExprBuilder chain;
+  const ExprId ca = chain.lit('a');
+  const ExprId cb = chain.lit('b');
+  const ExprId chain_opt_a = chain.alt(EMPTY_STR_ID, ca);
+  ExprId tails[21];
+  tails[0] = cb;
+  for (size_t i = 1; i <= 20; ++i)
+    tails[i] = chain.cat(chain_opt_a, tails[i - 1]);
+  const size_t compiled_nodes = chain.raw().size();
+  EXPECT_LE(compiled_nodes, size_t(32));
+  for (size_t i = 20; i >= 1; --i)
+    EXPECT_EQ(chain.alt(tails[i - 1], tails[i]), tails[i]);
+  EXPECT_EQ(chain.raw().size(), compiled_nodes);
 }

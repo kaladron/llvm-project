@@ -104,8 +104,9 @@ struct Expr {
   /// 4-bit truth table of empty-string nullability across anchor_ctx 0..3
   /// (bit c is 1 iff this node matches empty when active anchors == c).
   uint8_t nullable_mask : 4 = NULLABLE_NEVER;
-  /// Whether this expression or any child contains a Repeat node.
-  bool has_repeat : 1 = false;
+  /// Whether this expression or any child may participate in alternation
+  /// coalescing or subsumption (EmptyStr, Star, or Repeat).
+  bool can_coalesce : 1 = false;
   /// Saturated cumulative repetition multiplier for O(1) DAG expansion checks.
   uint16_t rep_expansion = 1;
   /// Precomputed 32-bit structural hash for O(1) lookup and rehashing.
@@ -140,8 +141,9 @@ private:
   }
 
   /// Create a leaf node with a specific nullability mask (and optional char).
-  constexpr Expr(ExprKind k, uint8_t null_mask, char c = '\0')
-      : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS), ch(c) {}
+  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, char c = '\0')
+      : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS),
+        can_coalesce(coalesce), ch(c) {}
   /// Create an Anchor node.
   constexpr Expr(uint8_t mask)
       : kind(ExprKind::Anchor),
@@ -151,36 +153,36 @@ private:
   constexpr Expr(uint32_t bs_id)
       : kind(ExprKind::ByteSet), byte_set_id(bs_id) {}
   /// Create a Star node.
-  constexpr Expr(ExprId b, bool repeats, uint16_t exp)
+  constexpr Expr(ExprId b, uint16_t exp)
       : kind(ExprKind::Star), nullable_mask(NULLABLE_ALWAYS),
-        has_repeat(repeats), rep_expansion(exp), body(b) {}
+        can_coalesce(true), rep_expansion(exp), body(b) {}
   /// Create a Repeat node.
   constexpr Expr(ExprId b, uint16_t min_rep, uint16_t max_rep,
                  uint8_t body_null_mask, uint16_t exp)
       : kind(ExprKind::Repeat),
         nullable_mask(((min_rep == 0) ? NULLABLE_ALWAYS : body_null_mask) &
                       NULLABLE_ALWAYS),
-        has_repeat(true), rep_expansion(exp), rep{b, min_rep, max_rep} {}
+        can_coalesce(true), rep_expansion(exp), rep{b, min_rep, max_rep} {}
   /// Create a binary node (Concat or Alt).
-  constexpr Expr(ExprKind k, uint8_t null_mask, bool repeats, uint16_t exp,
+  constexpr Expr(ExprKind k, uint8_t null_mask, bool coalesce, uint16_t exp,
                  ExprId l, ExprId r)
       : kind(k), nullable_mask(null_mask & NULLABLE_ALWAYS),
-        has_repeat(repeats), rep_expansion(exp), bin{l, r} {}
+        can_coalesce(coalesce), rep_expansion(exp), bin{l, r} {}
 
 public:
   static constexpr Expr make_empty_set() {
-    return Expr(ExprKind::EmptySet, NULLABLE_NEVER);
+    return Expr(ExprKind::EmptySet, NULLABLE_NEVER, false);
   }
   static constexpr Expr make_empty_str() {
-    return Expr(ExprKind::EmptyStr, NULLABLE_ALWAYS);
+    return Expr(ExprKind::EmptyStr, NULLABLE_ALWAYS, true);
   }
   static constexpr Expr make_literal(char c) {
-    return Expr(ExprKind::Literal, NULLABLE_NEVER, c);
+    return Expr(ExprKind::Literal, NULLABLE_NEVER, false, c);
   }
   static constexpr Expr make_anchor(uint8_t mask) { return Expr(mask); }
   static constexpr Expr make_byte_set(uint32_t bs_id) { return Expr(bs_id); }
-  static constexpr Expr make_star(ExprId b, bool repeats, uint16_t exp) {
-    return Expr(b, repeats, exp);
+  static constexpr Expr make_star(ExprId b, uint16_t exp) {
+    return Expr(b, exp);
   }
   static constexpr Expr make_repeat(ExprId b, uint16_t min_rep,
                                     uint16_t max_rep, uint8_t body_null_mask,
@@ -188,12 +190,12 @@ public:
     return Expr(b, min_rep, max_rep, body_null_mask, exp);
   }
   static constexpr Expr make_concat(ExprId l, ExprId r, uint8_t null_mask,
-                                    bool repeats, uint16_t exp) {
-    return Expr(ExprKind::Concat, null_mask, repeats, exp, l, r);
+                                    bool coalesce, uint16_t exp) {
+    return Expr(ExprKind::Concat, null_mask, coalesce, exp, l, r);
   }
   static constexpr Expr make_alt(ExprId l, ExprId r, uint8_t null_mask,
-                                 bool repeats, uint16_t exp) {
-    return Expr(ExprKind::Alt, null_mask, repeats, exp, l, r);
+                                 bool coalesce, uint16_t exp) {
+    return Expr(ExprKind::Alt, null_mask, coalesce, exp, l, r);
   }
 
   /// Equivalence check for hash-consing.

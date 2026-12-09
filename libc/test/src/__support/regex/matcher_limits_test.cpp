@@ -64,9 +64,13 @@ ExprId deriv(ExprBuilder &b, ExprId id, char ch) {
 TEST(LlvmLibcRegexMatcherLimitsTest, DeepNullableConcatChain) {
   // A chain of 2,000 optional 'a's followed by 'b'.  Walking it needs about
   // 2,000 stack frames, far more than DerivStack keeps inline, so the stack
-  // moves to the heap and grows several times.
+  // moves to the heap and grows several times.  AltSub collapses D_a back to
+  // the existing (a?)^1999 · b tail with zero new pool nodes.
   ExprBuilder b;
   const ExprId chain = build_nullable_a_chain(b, 2000);
+  const size_t compiled_nodes = b.raw().size();
+  EXPECT_EQ(deriv(b, chain, 'a'), b.get(chain).bin.right);
+  EXPECT_EQ(b.raw().size(), compiled_nodes);
   EXPECT_EQ(deriv(b, chain, 'b'), EMPTY_STR_ID);
   EXPECT_EQ(deriv(b, chain, 'x'), EMPTY_SET_ID);
   EXPECT_EQ(match(b.raw(), chain, "b"), MatchResult::Match);
@@ -76,10 +80,10 @@ TEST(LlvmLibcRegexMatcherLimitsTest, DeepNullableConcatChain) {
 TEST(LlvmLibcRegexMatcherLimitsTest, MultiByteChainReuseAndAltDerivative) {
   // A 24-element chain matched over several bytes.  The stack outgrows its
   // inline buffer on the first byte and match() keeps using it for the rest.
-  // D_a produces a non-trivial 24-branch alternation across the grown stack.
+  // D_a folds all 24 nullable tails via AltSub into (a?)^23 · b.
   ExprBuilder b;
   const ExprId chain = build_nullable_a_chain(b, 24);
-  EXPECT_EQ(b.verify_alt_spine(deriv(b, chain, 'a')), size_t(24));
+  EXPECT_EQ(deriv(b, chain, 'a'), b.get(chain).bin.right);
   EXPECT_EQ(match(b.raw(), chain, "b"), MatchResult::Match);
   EXPECT_EQ(match(b.raw(), chain, "aaab"), MatchResult::Match);
   EXPECT_EQ(match(b.raw(), chain, "xxxx"), MatchResult::NoMatch);
