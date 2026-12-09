@@ -158,6 +158,7 @@ add_object_library(
     libc.src.__support.libc_assert
     libc.src.__support.macros.attributes
     libc.src.__support.macros.optimization
+    libc.src.string.string_utils
   CXX_STANDARD
     20
 )

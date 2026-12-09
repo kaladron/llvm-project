@@ -1,0 +1,15 @@
+add_executable(
+  libc.benchmarks.regex.regex_benchmark
+  regex_benchmark.cpp
+)
+target_include_directories(
+  libc.benchmarks.regex.regex_benchmark
+  PRIVATE
+    ${LIBC_SOURCE_DIR}
+    ${LIBC_BUILD_DIR}
+)
+target_compile_features(
+  libc.benchmarks.regex.regex_benchmark
+  PRIVATE
+    cxx_std_20
+)

@@ -106,6 +106,10 @@ struct RegexInternal {
   ExprId reversed_root = INVALID_EXPR_ID;
   /// Compilation flags passed to regcomp.
   int cflags = 0;
+  /// True iff every string matched by root must begin with prefix_byte.
+  bool has_prefix_byte = false;
+  /// Required first byte for SIMD find_first_character skip-ahead.
+  uint8_t prefix_byte = 0;
   /// Reader/writer lock coordinating warm DFACache reads with cold derivative
   /// interning and generational flushes across concurrent regexec calls.
   RegexLock lock{};

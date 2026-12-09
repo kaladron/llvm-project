@@ -49,6 +49,20 @@ bool compile_internal(string_view pat, int cflags, RegexInternal &out) {
   out.root = *r;
   out.reversed_root = *rev;
   out.cflags = cflags;
+  ExprId cur = *r;
+  while (true) {
+    const LIBC_NAMESPACE::regex::Expr e = out.pool.get_base(cur);
+    if (e.kind == LIBC_NAMESPACE::regex::ExprKind::Concat) {
+      cur = e.bin.left;
+      continue;
+    }
+    if (e.kind == LIBC_NAMESPACE::regex::ExprKind::Literal &&
+        e.lit.lo == e.lit.hi) {
+      out.has_prefix_byte = true;
+      out.prefix_byte = e.lit.lo;
+    }
+    break;
+  }
   return true;
 }
 
@@ -277,5 +291,187 @@ TEST(LlvmLibcRegexDfaCacheTest, AntimirovBitVecAndAnchorEdgeCases) {
       EXPECT_EQ(sp.start, cases[i].exp_so);
       EXPECT_EQ(sp.end, cases[i].exp_eo);
     }
+  }
+}
+
+TEST(LlvmLibcRegexDfaCacheTest, SimdPrefilterAndInteriorSelfLoopAccel) {
+  // Verify non-prefilterable patterns leave has_prefix_byte false.
+  {
+    RegexInternal anchored, cls, nullable, icase;
+    ASSERT_TRUE(compile_internal("^hello", REG_EXTENDED, anchored));
+    ASSERT_TRUE(compile_internal("[a-z]+", REG_EXTENDED, cls));
+    ASSERT_TRUE(compile_internal("a*b", REG_EXTENDED, nullable));
+    ASSERT_TRUE(compile_internal("hello", REG_EXTENDED | REG_ICASE, icase));
+    EXPECT_FALSE(anchored.has_prefix_byte);
+    EXPECT_FALSE(cls.has_prefix_byte);
+    EXPECT_FALSE(nullable.has_prefix_byte);
+    EXPECT_FALSE(icase.has_prefix_byte);
+  }
+
+  // 100 KB buffer tests: miss, start, middle, end, false-positive prefixes,
+  // unaligned offsets, and short (< 16 B) inputs.
+  static constexpr size_t BUF_LEN = 100 * 1024;
+  LIBC_CONSTINIT static char hay[BUF_LEN + 1]{};
+  for (size_t i = 0; i < BUF_LEN; ++i)
+    hay[i] = '.';
+  hay[BUF_LEN] = '\0';
+
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("needle_xyz", REG_EXTENDED, ri));
+    EXPECT_TRUE(ri.has_prefix_byte);
+    EXPECT_EQ(ri.prefix_byte, uint8_t('n'));
+
+    MatchSpan sp{};
+    // Full-buffer miss.
+    EXPECT_EQ(
+        LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
+        MatchResult::NoMatch);
+
+    // False-positive 'n' prefixes scattered across buffer still report NoMatch.
+    hay[17] = 'n';
+    hay[4099] = 'n';
+    hay[BUF_LEN - 13] = 'n';
+    EXPECT_EQ(
+        LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
+        MatchResult::NoMatch);
+
+    // Place match at end, middle, and start (including unaligned slices).
+    static constexpr char NEEDLE[] = "needle_xyz";
+    auto place = [&](size_t off) {
+      for (size_t i = 0; i < 10; ++i)
+        hay[off + i] = NEEDLE[i];
+    };
+    auto clear = [&](size_t off) {
+      for (size_t i = 0; i < 10; ++i)
+        hay[off + i] = '.';
+    };
+
+    const size_t offsets[] = {BUF_LEN - 10, 50003, 0, 3};
+    for (size_t off : offsets) {
+      place(off);
+      ASSERT_EQ(
+          LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
+          MatchResult::Match);
+      EXPECT_EQ(sp.start, off);
+      EXPECT_EQ(sp.end, off + 10);
+      // Warm read-only hit on unaligned slice starting at hay + 1.
+      if (off >= 1) {
+        ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(
+                      ri, string_view(hay + 1, BUF_LEN - 1), sp),
+                  MatchResult::Match);
+        EXPECT_EQ(sp.start, off - 1);
+        EXPECT_EQ(sp.end, off + 9);
+      }
+      clear(off);
+    }
+
+    // Short (< 16 B) inputs.
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxneedle_xyz!", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(12));
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "needle_xy", sp),
+              MatchResult::NoMatch);
+  }
+
+  // Interior self-looping DFA state acceleration (foo:[^:]*:bar and a.*c).
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("foo:[^:]*:bar", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    // Warm up DFACache so the interior [^:]* state promotes to
+    // SELF_LOOP_ACCEL_BIT (single exit byte ':').
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "foo:abc:bar", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(0));
+    EXPECT_EQ(sp.end, size_t(11));
+
+    // Place "foo:" near start and ":bar" near end of the 100 KB buffer.
+    hay[100] = 'f';
+    hay[101] = 'o';
+    hay[102] = 'o';
+    hay[103] = ':';
+    hay[BUF_LEN - 10] = ':';
+    hay[BUF_LEN - 9] = 'b';
+    hay[BUF_LEN - 8] = 'a';
+    hay[BUF_LEN - 7] = 'r';
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
+        MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(100));
+    EXPECT_EQ(sp.end, BUF_LEN - 6);
+    auto warm = LIBC_NAMESPACE::regex::try_match_span_warm(
+        ri, string_view(hay, BUF_LEN), sp);
+    ASSERT_TRUE(warm.has_value());
+    EXPECT_EQ(*warm, MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(100));
+    EXPECT_EQ(sp.end, BUF_LEN - 6);
+  }
+
+  // Unanchored single-byte self-loop acceleration (a.*c, a.*a, a.*\n under
+  // REG_NEWLINE, ^foo:[^:]*:bar) and negative soundness checks (a(.*c|d)).
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a.*c", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxabbbcyy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
+    ASSERT_NE(ri.dfa_cache.get(), nullptr);
+    const uint16_t start_t =
+        ri.dfa_cache->lookup(ri.root, DFACache::Mode::UnanchoredFwd);
+    ASSERT_NE(start_t, DFACache::UNCOMPUTED);
+    const uint16_t after_a =
+        ri.dfa_cache->step(start_t & DFACache::OFFSET_MASK, 'a');
+    EXPECT_NE(static_cast<uint16_t>(after_a & DFACache::SELF_LOOP_ACCEL_BIT),
+              uint16_t(0));
+    EXPECT_EQ(ri.dfa_cache->accel_exit_byte_at(after_a & DFACache::OFFSET_MASK),
+              uint8_t('c'));
+  }
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a.*a", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "zzabbbayy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "zzabbb", sp),
+              MatchResult::NoMatch);
+  }
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("^foo:[^:]*:bar", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "foo:xyzxyz:bar!", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(0));
+    EXPECT_EQ(sp.end, size_t(14));
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xfoo:xyz:bar", sp),
+              MatchResult::NoMatch);
+  }
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a.*\n", REG_EXTENDED | REG_NEWLINE, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxabbb\nyy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
+  }
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a(.*c|d)", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxad", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(4));
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxabbbcyy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
   }
 }

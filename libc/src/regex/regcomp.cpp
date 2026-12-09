@@ -139,6 +139,22 @@ LLVM_LIBC_FUNCTION(int, regcomp,
 
   internal->root = *root;
   internal->cflags = cflags;
+  // Extract a required leading single-byte literal for SIMD skip-ahead.
+  {
+    regex::ExprId cur = *root;
+    while (true) {
+      const regex::Expr e = internal->pool.get_base(cur);
+      if (e.kind == regex::ExprKind::Concat) {
+        cur = e.bin.left;
+        continue;
+      }
+      if (e.kind == regex::ExprKind::Literal && e.lit.lo == e.lit.hi) {
+        internal->has_prefix_byte = true;
+        internal->prefix_byte = e.lit.lo;
+      }
+      break;
+    }
+  }
   preg->__internal = internal.release();
   preg->re_nsub = re_nsub;
   return 0;

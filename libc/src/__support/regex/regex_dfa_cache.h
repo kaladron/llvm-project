@@ -61,14 +61,18 @@ public:
 
 private:
   static constexpr uint8_t FLAG_UNIVERSAL_STAR = 1u << 0;
+  static constexpr uint8_t FLAG_ACCEL_SINGLE_BYTE = 1u << 1;
 
   struct StateDesc {
     ExprId expr = INVALID_EXPR_ID;
     uint16_t tagged_offset = 0;
+    uint16_t filled_classes = 0;
     uint8_t mode = 0;
     uint8_t flags = 0;
+    uint8_t accel_exit_byte = 0;
+    uint8_t pad = 0;
   };
-  static_assert(sizeof(StateDesc) == 8);
+  static_assert(sizeof(StateDesc) == 12);
 
   cpp::array<uint8_t, ALPHABET_SIZE> bytemap{};
   cpp::unique_ptr<StateDesc[]> states;
@@ -276,7 +280,8 @@ public:
   /// UNCOMPUTED (0) if the cache is full (caller should flush() and retry) or
   /// if table growth fails under OOM.
   uint16_t insert(ExprId expr, Mode mode, bool is_match, bool is_dead,
-                  bool is_univ_star = false) {
+                  bool is_univ_star = false, bool is_single_byte_accel = false,
+                  uint8_t accel_byte = 0) {
     LIBC_ASSERT(initialized);
     const uint16_t existing = lookup(expr, mode);
     if (existing != UNCOMPUTED)
@@ -299,12 +304,19 @@ public:
       tagged |= MATCH_BIT;
     if (is_dead)
       tagged |= DEAD_BIT;
+    const bool enable_accel = is_single_byte_accel && !is_match && !is_dead &&
+                              mode != Mode::UnanchoredRev;
+    if (enable_accel)
+      tagged |= SELF_LOOP_ACCEL_BIT;
 
     StateDesc &d = states[id];
     d.expr = expr;
     d.tagged_offset = tagged;
+    d.filled_classes = 0;
     d.mode = static_cast<uint8_t>(mode);
-    d.flags = is_univ_star ? FLAG_UNIVERSAL_STAR : 0;
+    d.flags = static_cast<uint8_t>((is_univ_star ? FLAG_UNIVERSAL_STAR : 0) |
+                                   (enable_accel ? FLAG_ACCEL_SINGLE_BYTE : 0));
+    d.accel_exit_byte = enable_accel ? accel_byte : 0;
 
     // Clear the newly allocated row (may hold zeros already, ensure clean).
     for (uint16_t c = 0; c < num_classes; ++c)
@@ -325,10 +337,75 @@ public:
   }
 
   /// Populates transition (from_offset, byte_class(c)) -> to_tagged.
+  /// When a non-matching, non-dead row becomes fully populated and self-loops
+  /// on 255 bytes with exactly one exit byte, promotes the state with
+  /// SELF_LOOP_ACCEL_BIT for SIMD find_first_character acceleration.
   void set_transition(uint16_t from_offset, uint8_t c, uint16_t to_tagged) {
     LIBC_ASSERT(initialized && from_offset >= num_classes &&
                 from_offset <= OFFSET_MASK);
-    transitions[static_cast<size_t>(from_offset) + bytemap[c]] = to_tagged;
+    const size_t idx = static_cast<size_t>(from_offset) + bytemap[c];
+    const bool was_empty = (transitions[idx] == UNCOMPUTED);
+    transitions[idx] = to_tagged;
+    if (!was_empty)
+      return;
+    const uint16_t id = static_cast<uint16_t>(from_offset / num_classes);
+    StateDesc &d = states[id];
+    ++d.filled_classes;
+    if (d.filled_classes != num_classes ||
+        (d.tagged_offset & (MATCH_BIT | DEAD_BIT | SELF_LOOP_ACCEL_BIT)) != 0 ||
+        d.mode == static_cast<uint8_t>(Mode::UnanchoredRev))
+      return;
+    // Check if exactly one equivalence class exits from_offset, and whether
+    // that class contains exactly one byte value.
+    uint16_t exit_cls = ALPHABET_SIZE;
+    for (uint16_t cls = 0; cls < num_classes; ++cls) {
+      const uint16_t dst =
+          transitions[static_cast<size_t>(from_offset) + cls] & OFFSET_MASK;
+      if (dst != from_offset) {
+        if (exit_cls != ALPHABET_SIZE)
+          return; // More than one exit class.
+        exit_cls = cls;
+      }
+    }
+    if (exit_cls == ALPHABET_SIZE)
+      return; // Dead self-loop.
+    uint16_t exit_byte = ALPHABET_SIZE;
+    for (size_t b = 0; b < ALPHABET_SIZE; ++b) {
+      if (bytemap[b] == exit_cls) {
+        if (exit_byte != ALPHABET_SIZE)
+          return; // More than one exit byte.
+        exit_byte = static_cast<uint16_t>(b);
+      }
+    }
+    if (exit_byte == ALPHABET_SIZE)
+      return;
+    d.flags |= FLAG_ACCEL_SINGLE_BYTE;
+    d.accel_exit_byte = static_cast<uint8_t>(exit_byte);
+    d.tagged_offset |= SELF_LOOP_ACCEL_BIT;
+    // Retroactively tag existing transitions pointing to from_offset.
+    const size_t total_cells =
+        static_cast<size_t>(state_count) * static_cast<size_t>(num_classes);
+    for (size_t i = num_classes; i < total_cells; ++i) {
+      const uint16_t cell = transitions[i];
+      if (cell != UNCOMPUTED && (cell & OFFSET_MASK) == from_offset)
+        transitions[i] = static_cast<uint16_t>(cell | SELF_LOOP_ACCEL_BIT);
+    }
+  }
+
+  /// Returns true iff offset has been promoted for single-byte SIMD skip-ahead.
+  bool has_single_byte_accel(uint16_t offset) const {
+    LIBC_ASSERT(initialized && offset >= num_classes && offset <= OFFSET_MASK);
+    const uint16_t id = static_cast<uint16_t>(offset / num_classes);
+    LIBC_ASSERT(id >= 1 && id < state_count);
+    return (states[id].flags & FLAG_ACCEL_SINGLE_BYTE) != 0;
+  }
+
+  /// Returns the single exit byte for a SELF_LOOP_ACCEL_BIT state.
+  uint8_t accel_exit_byte_at(uint16_t offset) const {
+    LIBC_ASSERT(initialized && offset >= num_classes && offset <= OFFSET_MASK);
+    const uint16_t id = static_cast<uint16_t>(offset / num_classes);
+    LIBC_ASSERT(id >= 1 && id < state_count);
+    return states[id].accel_exit_byte;
   }
 
   /// Resolves a premultiplied row offset back to its ExprId (cold path only).

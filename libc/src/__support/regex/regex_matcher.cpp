@@ -33,6 +33,7 @@
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_dfa_cache.h"
 #include "src/__support/regex/regex_expr_pool.h"
+#include "src/string/string_utils.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
@@ -464,6 +465,20 @@ ErrorOr<ExprId> try_reverse_leaf(ExprId cur, ExprPool &pool) {
 // resetting Gen-1 and switching to the lock-free Antimirov NFA fallback.
 constexpr size_t MAX_GENERATION_FLUSHES = 2;
 
+// Uses hardware-vectorized find_first_character (memchr) to jump pos forward
+// to the next occurrence of target within [pos, limit), or limit if absent.
+LIBC_INLINE size_t skip_to_byte(cpp::string_view input, size_t pos,
+                                size_t limit, uint8_t target) {
+  if (pos >= limit)
+    return limit;
+  const void *hit = internal::find_first_character(
+      reinterpret_cast<const unsigned char *>(input.data() + pos), target,
+      limit - pos);
+  return hit ? static_cast<size_t>(reinterpret_cast<const char *>(hit) -
+                                   input.data())
+             : limit;
+}
+
 // Arguments shared by the scan helpers below.  The helpers intern nodes in
 // pool, track generational flushes, optionally consult/populate dfa_cache, and
 // push frames on stack through these references.
@@ -476,6 +491,8 @@ struct MatchCtx {
   int cflags;
   int eflags;
   uint8_t flushes = 0;
+  bool has_prefix_byte = false;
+  uint8_t prefix_byte = 0;
 };
 
 // Handles a REG_ESPACE error from derivative_impl() or make_alt().  On an
@@ -544,19 +561,108 @@ FastMatchStatus maybe_flush_after_step(MatchCtx &mc, ExprId &live_root) {
   return FastMatchStatus::Match;
 }
 
+// Detects anchored self-loop states of the form Concat(Star(bs), tail) where
+// tail requires a single leading literal byte X and bs matches all 255 bytes
+// != X (e.g. ".*c", "[^:]*:bar", "[^\n]*\n").  Such states self-loop on all
+// 255 bytes != X and can immediately use SIMD find_first_character(X).
+bool detect_single_byte_self_loop(const ExprPool &pool, ExprId expr,
+                                  uint8_t &exit_byte) {
+  const Expr e = pool.get(expr);
+  if (e.kind != ExprKind::Concat)
+    return false;
+  const Expr le = pool.get(e.bin.left);
+  if (le.kind != ExprKind::Star)
+    return false;
+  const Expr be = pool.get(le.body);
+  if (be.kind != ExprKind::ByteSet)
+    return false;
+  // Extract required leading literal byte from e.bin.right.
+  ExprId cur = e.bin.right;
+  while (true) {
+    const Expr re = pool.get(cur);
+    if (re.kind == ExprKind::Concat) {
+      cur = re.bin.left;
+      continue;
+    }
+    if (re.kind != ExprKind::Literal || re.lit.lo != re.lit.hi)
+      return false;
+    const uint8_t target = re.lit.lo;
+    // Verify bs matches every byte != target (all 256 bytes, or all 255 bytes
+    // except target).
+    ByteSet expected = ALL_BYTES_SET;
+    const ByteSet &bs = pool.get_byte_set(be.byte_set_id);
+    if (bs == expected) {
+      exit_byte = target;
+      return true;
+    }
+    expected.reset(target);
+    if (bs == expected) {
+      exit_byte = target;
+      return true;
+    }
+    return false;
+  }
+}
+
+// Detects unanchored forward self-loop states of the form Alt(pattern, R) (in
+// either branch order) where R satisfies detect_single_byte_self_loop(..., X)
+// and D_y(pattern, ANCHOR_NONE) is guaranteed to be EMPTY_SET or R for every
+// byte y != X:
+//   - pattern = Concat(char_matcher, R) (e.g. "a.*c", "[a-z][^:]*:bar"), or
+//   - pattern = Concat(Anchor(m), _) with m != 0 (e.g. "^foo:[^:]*:bar").
+bool detect_unanchored_single_byte_self_loop(const ExprPool &pool, ExprId expr,
+                                             ExprId pattern,
+                                             uint8_t &exit_byte) {
+  if (pattern == INVALID_EXPR_ID)
+    return false;
+  const Expr e = pool.get(expr);
+  if (e.kind != ExprKind::Alt)
+    return false;
+  ExprId other = INVALID_EXPR_ID;
+  if (e.bin.left == pattern)
+    other = e.bin.right;
+  else if (e.bin.right == pattern)
+    other = e.bin.left;
+  else
+    return false;
+  if (!detect_single_byte_self_loop(pool, other, exit_byte))
+    return false;
+  const Expr pe = pool.get(pattern);
+  if (pe.kind != ExprKind::Concat)
+    return false;
+  const Expr ple = pool.get(pe.bin.left);
+  if (pe.bin.right == other && is_char_matcher(ple.kind))
+    return true;
+  if (ple.kind == ExprKind::Anchor && ple.anchor_mask != ANCHOR_NONE)
+    return true;
+  return false;
+}
+
 // Inserts (expr, mode) into cache, flushing the cache once if full so callers
 // always receive a valid tagged offset unless table growth hits heap OOM.
 uint16_t cache_insert_state(DFACache &cache, const ExprPool &pool, ExprId expr,
-                            DFACache::Mode mode) {
+                            DFACache::Mode mode,
+                            ExprId unanchored_pattern = INVALID_EXPR_ID) {
   const bool is_match = pool.is_nullable(expr, ANCHOR_NONE);
   const bool is_dead = (mode == DFACache::Mode::Anchored) &&
                        (expr == EMPTY_SET_ID || expr == EMPTY_STR_ID);
   const bool is_univ =
       (mode == DFACache::Mode::Anchored) && is_universal_star(expr, pool);
-  uint16_t tagged = cache.insert(expr, mode, is_match, is_dead, is_univ);
+  uint8_t accel_byte = 0;
+  bool is_accel = false;
+  if (!is_match && !is_dead) {
+    if (mode == DFACache::Mode::Anchored)
+      is_accel = detect_single_byte_self_loop(pool, expr, accel_byte);
+    else if (mode == DFACache::Mode::UnanchoredFwd)
+      is_accel = detect_unanchored_single_byte_self_loop(
+          pool, expr, unanchored_pattern, accel_byte);
+  }
+  uint16_t tagged = cache.insert(expr, mode, is_match, is_dead, is_univ,
+                                 is_accel, accel_byte);
   if (tagged == DFACache::UNCOMPUTED && cache.is_full()) {
     cache.flush();
-    tagged = cache.insert(expr, mode, is_match, is_dead, is_univ);
+    tagged = cache.insert(expr, mode, is_match, is_dead, is_univ, is_accel,
+                          accel_byte);
   }
   return tagged;
 }
@@ -691,11 +797,21 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
   // union with pattern so a new match can begin at the next boundary position.
   ExprId state = pattern;
   for (size_t pos = 0; pos < mc.input.size();) {
+    if (state == pattern && mc.has_prefix_byte) {
+      pos = skip_to_byte(mc.input, pos, mc.input.size(), mc.prefix_byte);
+      if (pos >= mc.input.size())
+        break;
+      ctx = ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+    }
     if (pos >= dfa_slice.start && pos < dfa_slice.end) {
-      uint16_t cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
-                                               DFACache::Mode::UnanchoredFwd);
+      uint16_t cur_tagged =
+          cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                             DFACache::Mode::UnanchoredFwd, pattern);
       if (cur_tagged != DFACache::UNCOMPUTED) {
         uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+          pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                             mc.dfa_cache->accel_exit_byte_at(cur_off));
         bool state_in_cache = true;
         while (pos < dfa_slice.end) {
           const uint8_t c = static_cast<uint8_t>(mc.input[pos]);
@@ -704,6 +820,13 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
                           (cell & ~DFACache::OFFSET_MASK) == 0)) {
             cur_off = cell;
             ++pos;
+            continue;
+          }
+          if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+            cur_off = cell & DFACache::OFFSET_MASK;
+            ++pos;
+            pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                               mc.dfa_cache->accel_exit_byte_at(cur_off));
             continue;
           }
           if ((cell & DFACache::MATCH_BIT) != 0) {
@@ -751,8 +874,9 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
             return out;
           }
           if (mc.dfa_cache->generation() == gen_before) {
-            const uint16_t next_tagged = cache_insert_state(
-                *mc.dfa_cache, mc.pool, next, DFACache::Mode::UnanchoredFwd);
+            const uint16_t next_tagged =
+                cache_insert_state(*mc.dfa_cache, mc.pool, next,
+                                   DFACache::Mode::UnanchoredFwd, pattern);
             if (next_tagged != DFACache::UNCOMPUTED &&
                 mc.dfa_cache->generation() == gen_before)
               mc.dfa_cache->set_transition(cur_off, c, next_tagged);
@@ -783,13 +907,17 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
             return out;
           }
           ++pos;
-          cur_tagged = cache_insert_state(*mc.dfa_cache, mc.pool, state,
-                                          DFACache::Mode::UnanchoredFwd);
+          cur_tagged =
+              cache_insert_state(*mc.dfa_cache, mc.pool, state,
+                                 DFACache::Mode::UnanchoredFwd, pattern);
           if (cur_tagged == DFACache::UNCOMPUTED) {
             state_in_cache = false;
             break;
           }
           cur_off = cur_tagged & DFACache::OFFSET_MASK;
+          if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+            pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                               mc.dfa_cache->accel_exit_byte_at(cur_off));
         }
         if (state_in_cache)
           state = mc.dfa_cache->expr_at(cur_off);
@@ -851,6 +979,9 @@ LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
                                                DFACache::Mode::Anchored);
       if (cur_tagged != DFACache::UNCOMPUTED) {
         uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+          pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                             mc.dfa_cache->accel_exit_byte_at(cur_off));
         bool state_in_cache = true;
         bool terminated = false;
         while (pos < dfa_slice.end) {
@@ -863,6 +994,13 @@ LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
             continue;
           }
           if (cell != DFACache::UNCOMPUTED) {
+            if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+              cur_off = cell & DFACache::OFFSET_MASK;
+              ++pos;
+              pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                                 mc.dfa_cache->accel_exit_byte_at(cur_off));
+              continue;
+            }
             if ((cell & DFACache::MATCH_BIT) != 0)
               horizon = pos + 1;
             if ((cell & DFACache::DEAD_BIT) != 0) {
@@ -905,6 +1043,9 @@ LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
             break;
           }
           cur_off = cur_tagged & DFACache::OFFSET_MASK;
+          if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+            pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                               mc.dfa_cache->accel_exit_byte_at(cur_off));
         }
         if (terminated)
           break;
@@ -1089,6 +1230,39 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
   DfaSlice dfa_slice = compute_fwd_dfa_slice(mc, start);
 
   for (size_t pos = start; pos < mc.input.size();) {
+    // Fast-forward leading literal chains directly against input without
+    // interning intermediate derivative states.
+    while (pos < mc.input.size()) {
+      const Expr fe = mc.pool.get(fwd_state);
+      if (fe.kind == ExprKind::Literal) {
+        const uint8_t b = static_cast<uint8_t>(mc.input[pos]);
+        if (b == fe.lit.lo || b == fe.lit.hi) {
+          ++pos;
+          end = pos;
+        }
+        fwd_state = EMPTY_SET_ID;
+        break;
+      }
+      if (fe.kind == ExprKind::Concat) {
+        const Expr le = mc.pool.get(fe.bin.left);
+        if (le.kind == ExprKind::Literal) {
+          const uint8_t b = static_cast<uint8_t>(mc.input[pos]);
+          if (b != le.lit.lo && b != le.lit.hi) {
+            fwd_state = EMPTY_SET_ID;
+            break;
+          }
+          ++pos;
+          fwd_state = fe.bin.right;
+          ctx = ctx_at(mc.input, pos, mc.cflags, mc.eflags);
+          if (mc.pool.is_nullable(fwd_state, ctx))
+            end = pos;
+          continue;
+        }
+      }
+      break;
+    }
+    if (pos >= mc.input.size())
+      break;
     if (is_universal_star(fwd_state, mc.pool)) {
       end = mc.input.size();
       break;
@@ -1100,6 +1274,9 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
           *mc.dfa_cache, mc.pool, fwd_state, DFACache::Mode::Anchored);
       if (cur_tagged != DFACache::UNCOMPUTED) {
         uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+          pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                             mc.dfa_cache->accel_exit_byte_at(cur_off));
         bool state_in_cache = true;
         bool terminated = false;
         while (pos < dfa_slice.end) {
@@ -1112,6 +1289,13 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
             continue;
           }
           if (cell != DFACache::UNCOMPUTED) {
+            if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+              cur_off = cell & DFACache::OFFSET_MASK;
+              ++pos;
+              pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                                 mc.dfa_cache->accel_exit_byte_at(cur_off));
+              continue;
+            }
             const uint16_t next_off = cell & DFACache::OFFSET_MASK;
             if ((cell & DFACache::MATCH_BIT) != 0) {
               end = pos + 1;
@@ -1170,6 +1354,9 @@ LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
             break;
           }
           cur_off = cur_tagged & DFACache::OFFSET_MASK;
+          if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+            pos = skip_to_byte(mc.input, pos, dfa_slice.end,
+                               mc.dfa_cache->accel_exit_byte_at(cur_off));
         }
         if (terminated)
           break;
@@ -2133,12 +2320,26 @@ cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
       cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
   if (start_tagged == DFACache::UNCOMPUTED)
     return cpp::nullopt;
-  uint16_t cur_off = start_tagged & DFACache::OFFSET_MASK;
-  for (size_t pos = 0; pos < input.size(); ++pos) {
+  const uint16_t start_off = start_tagged & DFACache::OFFSET_MASK;
+  uint16_t cur_off = start_off;
+  for (size_t pos = 0; pos < input.size();) {
+    if (cur_off == start_off && internal.has_prefix_byte) {
+      pos = skip_to_byte(input, pos, input.size(), internal.prefix_byte);
+      if (pos >= input.size())
+        break;
+    }
     const uint16_t cell = cache.step(cur_off, static_cast<uint8_t>(input[pos]));
     if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
                     (cell & ~DFACache::OFFSET_MASK) == 0)) {
       cur_off = cell;
+      ++pos;
+      continue;
+    }
+    if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+      cur_off = cell & DFACache::OFFSET_MASK;
+      ++pos;
+      pos = skip_to_byte(input, pos, input.size(),
+                         cache.accel_exit_byte_at(cur_off));
       continue;
     }
     if ((cell & DFACache::MATCH_BIT) != 0)
@@ -2166,14 +2367,28 @@ cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
         cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
     if (start_tagged == DFACache::UNCOMPUTED)
       return cpp::nullopt;
-    uint16_t cur_off = start_tagged & DFACache::OFFSET_MASK;
+    const uint16_t start_off = start_tagged & DFACache::OFFSET_MASK;
+    uint16_t cur_off = start_off;
     bool found = false;
-    for (size_t pos = 0; pos < input.size(); ++pos) {
+    for (size_t pos = 0; pos < input.size();) {
+      if (cur_off == start_off && internal.has_prefix_byte) {
+        pos = skip_to_byte(input, pos, input.size(), internal.prefix_byte);
+        if (pos >= input.size())
+          break;
+      }
       const uint8_t c = static_cast<uint8_t>(input[pos]);
       const uint16_t cell = cache.step(cur_off, c);
       if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
                       (cell & ~DFACache::OFFSET_MASK) == 0)) {
         cur_off = cell;
+        ++pos;
+        continue;
+      }
+      if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+        cur_off = cell & DFACache::OFFSET_MASK;
+        ++pos;
+        pos = skip_to_byte(input, pos, input.size(),
+                           cache.accel_exit_byte_at(cur_off));
         continue;
       }
       if ((cell & DFACache::MATCH_BIT) != 0) {
@@ -2202,16 +2417,24 @@ cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
     size_t horizon = first_end;
     if (!active_dead) {
       uint16_t cur_off = active_off;
-      for (size_t pos = first_end; pos < input.size(); ++pos) {
+      for (size_t pos = first_end; pos < input.size();) {
         const uint16_t cell =
             cache.step(cur_off, static_cast<uint8_t>(input[pos]));
         if (cell == DFACache::UNCOMPUTED)
           return cpp::nullopt;
+        if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+          cur_off = cell & DFACache::OFFSET_MASK;
+          ++pos;
+          pos = skip_to_byte(input, pos, input.size(),
+                             cache.accel_exit_byte_at(cur_off));
+          continue;
+        }
         if ((cell & DFACache::MATCH_BIT) != 0)
           horizon = pos + 1;
         if ((cell & DFACache::DEAD_BIT) != 0)
           break;
         cur_off = cell & DFACache::OFFSET_MASK;
+        ++pos;
       }
     }
 
@@ -2256,30 +2479,75 @@ cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
   }
 
   size_t end = start;
-  const uint16_t fwd_tagged =
-      cache.lookup(internal.root, DFACache::Mode::Anchored);
-  if (fwd_tagged == DFACache::UNCOMPUTED)
-    return cpp::nullopt;
-  uint16_t cur_off = fwd_tagged & DFACache::OFFSET_MASK;
-  if (cache.is_universal_star_at(cur_off)) {
-    end = input.size();
-  } else if ((fwd_tagged & DFACache::DEAD_BIT) == 0) {
-    for (size_t pos = start; pos < input.size(); ++pos) {
-      const uint16_t cell =
-          cache.step(cur_off, static_cast<uint8_t>(input[pos]));
-      if (cell == DFACache::UNCOMPUTED)
-        return cpp::nullopt;
-      const uint16_t next_off = cell & DFACache::OFFSET_MASK;
-      if ((cell & DFACache::MATCH_BIT) != 0) {
-        end = pos + 1;
-        if (LIBC_UNLIKELY(cache.is_universal_star_at(next_off))) {
-          end = input.size();
+  size_t fwd_pos = start;
+  ExprId fwd_cur = internal.root;
+  // Fast-forward immutable Gen-0 leading literal chain read-only (matching
+  // find_longest_end()).
+  while (fwd_pos < input.size()) {
+    const Expr fe = internal.pool.get_base(fwd_cur);
+    if (fe.kind == ExprKind::Literal) {
+      const uint8_t b = static_cast<uint8_t>(input[fwd_pos]);
+      if (b == fe.lit.lo || b == fe.lit.hi) {
+        ++fwd_pos;
+        end = fwd_pos;
+      }
+      fwd_cur = EMPTY_SET_ID;
+      break;
+    }
+    if (fe.kind == ExprKind::Concat) {
+      const Expr le = internal.pool.get_base(fe.bin.left);
+      if (le.kind == ExprKind::Literal) {
+        const uint8_t b = static_cast<uint8_t>(input[fwd_pos]);
+        if (b != le.lit.lo && b != le.lit.hi) {
+          fwd_cur = EMPTY_SET_ID;
           break;
         }
+        ++fwd_pos;
+        fwd_cur = fe.bin.right;
+        if (internal.pool.get_base(fwd_cur).nullable_mask != NULLABLE_NEVER)
+          end = fwd_pos;
+        continue;
       }
-      if ((cell & DFACache::DEAD_BIT) != 0)
-        break;
-      cur_off = next_off;
+    }
+    break;
+  }
+  if (fwd_pos < input.size() && fwd_cur != EMPTY_SET_ID &&
+      fwd_cur != EMPTY_STR_ID) {
+    const uint16_t fwd_tagged = cache.lookup(fwd_cur, DFACache::Mode::Anchored);
+    if (fwd_tagged == DFACache::UNCOMPUTED)
+      return cpp::nullopt;
+    uint16_t cur_off = fwd_tagged & DFACache::OFFSET_MASK;
+    if (cache.is_universal_star_at(cur_off)) {
+      end = input.size();
+    } else if ((fwd_tagged & DFACache::DEAD_BIT) == 0) {
+      if ((fwd_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+        fwd_pos = skip_to_byte(input, fwd_pos, input.size(),
+                               cache.accel_exit_byte_at(cur_off));
+      for (size_t pos = fwd_pos; pos < input.size();) {
+        const uint16_t cell =
+            cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+        if (cell == DFACache::UNCOMPUTED)
+          return cpp::nullopt;
+        if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+          cur_off = cell & DFACache::OFFSET_MASK;
+          ++pos;
+          pos = skip_to_byte(input, pos, input.size(),
+                             cache.accel_exit_byte_at(cur_off));
+          continue;
+        }
+        const uint16_t next_off = cell & DFACache::OFFSET_MASK;
+        if ((cell & DFACache::MATCH_BIT) != 0) {
+          end = pos + 1;
+          if (LIBC_UNLIKELY(cache.is_universal_star_at(next_off))) {
+            end = input.size();
+            break;
+          }
+        }
+        if ((cell & DFACache::DEAD_BIT) != 0)
+          break;
+        cur_off = next_off;
+        ++pos;
+      }
     }
   }
 
@@ -2298,8 +2566,20 @@ FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
 
 FastMatchStatus match_fast(RegexInternal &internal, cpp::string_view input,
                            int eflags) {
-  return match_fast(internal.pool, internal.root, input, internal.cflags,
-                    eflags, ensure_dfa_cache(internal));
+  DerivStack stack;
+  DerivMemo memo;
+  MatchCtx mc{internal.pool,
+              input,
+              stack,
+              memo,
+              ensure_dfa_cache(internal),
+              internal.cflags,
+              eflags,
+              0,
+              internal.has_prefix_byte,
+              internal.prefix_byte};
+  return find_first_match_end(mc, internal.root, /*need_active_state=*/false)
+      .status;
 }
 
 LIBC_NOINLINE MatchResult match_antimirov(const ExprPool &pool,
@@ -2373,9 +2653,44 @@ FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
 
 FastMatchStatus match_span_fast(RegexInternal &internal, cpp::string_view input,
                                 MatchSpan &span, int eflags) {
-  return match_span_fast(internal.pool, internal.root, internal.reversed_root,
-                         input, span, internal.cflags, eflags,
-                         ensure_dfa_cache(internal));
+  LIBC_ASSERT(internal.pool.is_valid_input(internal.reversed_root));
+  DerivStack stack;
+  DerivMemo memo;
+  MatchCtx mc{internal.pool,
+              input,
+              stack,
+              memo,
+              ensure_dfa_cache(internal),
+              internal.cflags,
+              eflags,
+              0,
+              internal.has_prefix_byte,
+              internal.prefix_byte};
+  const FirstMatchEnd first =
+      find_first_match_end(mc, internal.root, /*need_active_state=*/true);
+  if (first.status != FastMatchStatus::Match)
+    return first.status;
+
+  size_t start = 0;
+  if (first.end_pos > 0) {
+    size_t horizon = 0;
+    FastMatchStatus st = find_match_horizon(
+        mc, first.active_state, first.end_pos, first.end_ctx, horizon);
+    if (st != FastMatchStatus::Match)
+      return st;
+    st = find_leftmost_start(mc, internal.reversed_root, first.end_pos, horizon,
+                             start);
+    if (st != FastMatchStatus::Match)
+      return st;
+  }
+
+  size_t end = 0;
+  FastMatchStatus st = find_longest_end(mc, internal.root, start, end);
+  if (st != FastMatchStatus::Match)
+    return st;
+
+  span = {start, end};
+  return FastMatchStatus::Match;
 }
 
 LIBC_NOINLINE MatchResult match_span_antimirov(
