@@ -15,8 +15,13 @@
 #define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_AST_H
 
 #include "hdr/limits_macros.h"
+#include "hdr/regex_macros.h"
 #include "hdr/stdint_proxy.h"
+#include "hdr/types/size_t.h"
 #include "src/__support/CPP/bitset.h"
+#include "src/__support/CPP/string_view.h"
+#include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 
 namespace LIBC_NAMESPACE_DECL {
@@ -245,6 +250,33 @@ public:
   }
 };
 static_assert(sizeof(Expr) == 16, "Expr must remain 16 bytes");
+
+/// Outcome of evaluating a regular expression against an input string.
+enum class MatchResult {
+  Match,
+  NoMatch,
+  OutOfMemory,
+};
+
+/// Byte offset range [start, end) of a whole match within input.
+struct MatchSpan {
+  size_t start = 0;
+  size_t end = 0;
+};
+
+/// Computes the active AnchorKind bitmask at boundary position pos in input.
+LIBC_INLINE constexpr uint8_t anchor_ctx_at(cpp::string_view input, size_t pos,
+                                            int cflags, int eflags) {
+  LIBC_ASSERT(pos <= input.size());
+  uint8_t ctx = ANCHOR_NONE;
+  if ((pos == 0 && !(eflags & REG_NOTBOL)) ||
+      (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n'))
+    ctx |= ANCHOR_BOL;
+  if ((pos == input.size() && !(eflags & REG_NOTEOL)) ||
+      (pos < input.size() && (cflags & REG_NEWLINE) && input[pos] == '\n'))
+    ctx |= ANCHOR_EOL;
+  return ctx;
+}
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

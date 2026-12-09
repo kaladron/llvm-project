@@ -26,19 +26,6 @@
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
 
-/// Outcome of evaluating a regular expression against an input string.
-enum class MatchResult {
-  Match,
-  NoMatch,
-  OutOfMemory,
-};
-
-/// Byte offset range [start, end) of a whole match within input.
-struct MatchSpan {
-  size_t start = 0;
-  size_t end = 0;
-};
-
 /// Computes the Brzozowski derivative D_c(id) with respect to byte c when
 /// stepping across c from a boundary position with active anchor mask
 /// ctx_before.

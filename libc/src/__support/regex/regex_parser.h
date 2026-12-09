@@ -19,15 +19,17 @@
 #include "src/__support/macros/config.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_expr_pool.h"
+#include "src/__support/regex/regex_submatch.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
 
 // Parses an Extended Regular Expression (ERE) into the given ExprPool.
 // Optionally populates out_re_nsub with the count of parenthesized
-// subexpressions.
+// subexpressions and builds out_submatch when non-null.
 ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags, ExprPool &pool,
-                          size_t *out_re_nsub = nullptr);
+                          size_t *out_re_nsub = nullptr,
+                          SubmatchTree *out_submatch = nullptr);
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

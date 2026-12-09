@@ -16,6 +16,8 @@
 #include "hdr/regex_macros.h"
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/string_view.h"
+#include "src/__support/CPP/unique_ptr.h"
+#include "src/__support/CPP/utility.h"
 #include "src/__support/checked_ptr.h"
 #include "src/__support/common.h"
 #include "src/__support/error_or.h"
@@ -25,6 +27,7 @@
 #include "src/__support/regex/regex_internal.h"
 #include "src/__support/regex/regex_matcher.h"
 #include "src/__support/regex/regex_parser.h"
+#include "src/__support/regex/regex_submatch.h"
 
 namespace LIBC_NAMESPACE_DECL {
 
@@ -53,9 +56,21 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   if (!internal)
     return REG_ESPACE;
 
+  const cpp::string_view pattern_view(pattern);
+  cpp::unique_ptr<regex::SubmatchTree> submatch;
+  // Skip building SubmatchTree when REG_NOSUB/REG_NOSPEC is set or the pattern
+  // contains no '(' (which covers both ERE '(' and BRE '\(').
+  if (!(cflags & REG_NOSUB) && !(cflags & REG_NOSPEC) &&
+      pattern_view.find_first_of('(') != cpp::string_view::npos) {
+    auto sm = make_unique<regex::SubmatchTree>();
+    if (!sm)
+      return REG_ESPACE;
+    submatch = sm.take_unique();
+  }
+
   size_t re_nsub = 0;
   ErrorOr<regex::ExprId> root = regex::parse_ere(
-      cpp::string_view(pattern), cflags, internal->pool, &re_nsub);
+      pattern_view, cflags, internal->pool, &re_nsub, submatch.get());
   if (!root.has_value())
     return root.error();
 
@@ -70,6 +85,8 @@ LLVM_LIBC_FUNCTION(int, regcomp,
     if (!rev.has_value())
       return rev.error();
     internal->reversed_root = *rev;
+    if (re_nsub > 0)
+      internal->submatch = cpp::move(submatch);
   }
 
   internal->root = *root;

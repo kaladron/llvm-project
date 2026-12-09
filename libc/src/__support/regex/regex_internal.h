@@ -14,9 +14,11 @@
 #ifndef LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_INTERNAL_H
 #define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_INTERNAL_H
 
+#include "src/__support/CPP/unique_ptr.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_expr_pool.h"
+#include "src/__support/regex/regex_submatch.h"
 #include "src/__support/threads/spin_lock.h"
 
 namespace LIBC_NAMESPACE_DECL {
@@ -36,6 +38,9 @@ struct RegexInternal {
   /// Spinlock serialising lazy derivative interning across concurrent regexec
   /// calls sharing the same const regex_t*.
   SpinLock lock{};
+  /// Immutable parse tree for span-restricted subgroup capture (null when
+  /// REG_NOSUB is set or re_nsub == 0).
+  cpp::unique_ptr<SubmatchTree> submatch;
 };
 
 } // namespace regex

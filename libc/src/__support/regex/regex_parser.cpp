@@ -28,6 +28,7 @@
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_charclass.h"
 #include "src/__support/regex/regex_expr_pool.h"
+#include "src/__support/regex/regex_submatch.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
@@ -210,10 +211,28 @@ constexpr cpp::optional<uint16_t> consume_bound(cpp::string_view &spec) {
   return static_cast<uint16_t>(val);
 }
 
+struct ParsedNode {
+  ExprId expr = INVALID_EXPR_ID;
+  SubmatchId sub = INVALID_SUBMATCH_ID;
+};
+
+ErrorOr<ParsedNode> wrap_leaf(ErrorOr<ExprId> expr_res, const ExprPool &pool,
+                              SubmatchTree *submatch) {
+  if (!expr_res.has_value())
+    return Error(expr_res.error());
+  if (submatch == nullptr)
+    return ParsedNode{*expr_res, INVALID_SUBMATCH_ID};
+  ErrorOr<SubmatchId> sid = submatch->make_leaf_from_expr(*expr_res, pool);
+  if (!sid.has_value())
+    return Error(sid.error());
+  return ParsedNode{*expr_res, *sid};
+}
+
 // Parses a trailing '{m}', '{m,}', or '{m,n}' interval quantifier after '{' has
 // been matched with a leading digit.
-ErrorOr<ExprId> parse_repeat_bounds(cpp::string_view &rem, ExprId atom,
-                                    ExprPool &pool, ExprId &prefix_atom) {
+ErrorOr<ParsedNode> parse_repeat_bounds(cpp::string_view &rem, ParsedNode atom,
+                                        ExprPool &pool, SubmatchTree *submatch,
+                                        ExprId &prefix_atom) {
   rem.remove_prefix(1);
   // Scan for '}' before parsing bounds so unclosed "a{1,x" reports REG_EBRACE.
   size_t close_pos = rem.find_first_of('}');
@@ -244,33 +263,45 @@ ErrorOr<ExprId> parse_repeat_bounds(cpp::string_view &rem, ExprId atom,
   }
 
   uint16_t bound = (max_val == REPEAT_INF) ? min_val : max_val;
-  if (static_cast<uint32_t>(bound) * pool.get(atom).rep_expansion >
+  if (static_cast<uint32_t>(bound) * pool.get(atom.expr).rep_expansion >
       MAX_REPEAT_EXPANSION)
     return Error(REG_ESPACE);
+  ErrorOr<ExprId> expr_res = INVALID_EXPR_ID;
   if (min_val == 1 && max_val == REPEAT_INF) {
-    ErrorOr<ExprId> star = pool.make_star(atom);
-    if (star.has_value())
-      prefix_atom = atom;
-    return star;
+    expr_res = pool.make_star(atom.expr);
+    if (expr_res.has_value())
+      prefix_atom = atom.expr;
+  } else {
+    expr_res = pool.make_repeat(atom.expr, min_val, max_val);
   }
-  return pool.make_repeat(atom, min_val, max_val);
+  if (!expr_res.has_value())
+    return Error(expr_res.error());
+
+  SubmatchId sub_id = INVALID_SUBMATCH_ID;
+  if (submatch != nullptr) {
+    ErrorOr<SubmatchId> sr = submatch->make_repeat(atom.sub, min_val, max_val);
+    if (!sr.has_value())
+      return Error(sr.error());
+    sub_id = *sr;
+  }
+  return ParsedNode{*expr_res, sub_id};
 }
 
 struct ParsedAtomStack;
 
-ErrorOr<ExprId> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
-                          size_t depth, size_t &re_nsub,
-                          ParsedAtomStack &stack);
+ErrorOr<ParsedNode> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
+                              SubmatchTree *submatch, size_t depth,
+                              size_t &re_nsub, ParsedAtomStack &stack);
 
 // Parses a single ERE atom and an optional trailing '*', '+', '?', or '{m,n}'
 // quantifier.
-ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
-                                      ExprPool &pool, size_t depth,
-                                      size_t &re_nsub, ParsedAtomStack &stack,
-                                      ExprId &prefix_atom) {
+ErrorOr<ParsedNode>
+parse_quantified_atom(cpp::string_view &rem, int cflags, ExprPool &pool,
+                      SubmatchTree *submatch, size_t depth, size_t &re_nsub,
+                      ParsedAtomStack &stack, ExprId &prefix_atom) {
   char c = rem.front();
   rem.remove_prefix(1);
-  ErrorOr<ExprId> atom = INVALID_EXPR_ID;
+  ErrorOr<ParsedNode> atom = ParsedNode{};
   bool can_repeat = true;
   switch (c) {
   case '\\': {
@@ -285,7 +316,7 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
       const ByteSet &bs = (c == 'd')   ? DIGIT_CLASS_SET
                           : (c == 's') ? SPACE_CLASS_SET
                                        : WORD_CLASS_SET;
-      atom = pool.make_byte_set(bs);
+      atom = wrap_leaf(pool.make_byte_set(bs), pool, submatch);
       break;
     }
     case 'D':
@@ -297,13 +328,14 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
       bs.flip();
       if (cflags & REG_NEWLINE)
         bs.reset('\n');
-      atom = pool.make_byte_set(bs);
+      atom = wrap_leaf(pool.make_byte_set(bs), pool, submatch);
       break;
     }
     default:
       if (is_unimplemented_ere_escape(c))
         return Error(REG_BADPAT);
-      atom = emit_char_lit(static_cast<uint8_t>(c), cflags, pool);
+      atom = wrap_leaf(emit_char_lit(static_cast<uint8_t>(c), cflags, pool),
+                       pool, submatch);
       break;
     }
     break;
@@ -316,15 +348,15 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
     } else {
       bs.flip();
     }
-    atom = pool.make_byte_set(bs);
+    atom = wrap_leaf(pool.make_byte_set(bs), pool, submatch);
     break;
   }
   case '^':
-    atom = pool.make_anchor(ANCHOR_BOL);
+    atom = wrap_leaf(pool.make_anchor(ANCHOR_BOL), pool, submatch);
     can_repeat = false;
     break;
   case '$':
-    atom = pool.make_anchor(ANCHOR_EOL);
+    atom = wrap_leaf(pool.make_anchor(ANCHOR_EOL), pool, submatch);
     can_repeat = false;
     break;
   // Valid postfix '*', '+', '?', or '{m,n}' is consumed after a repeatable
@@ -337,32 +369,45 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
   case '{':
     if (!rem.empty() && internal::isdigit(rem.front()))
       return Error(REG_BADRPT);
-    atom = emit_char_lit(static_cast<uint8_t>('{'), cflags, pool);
+    atom = wrap_leaf(emit_char_lit(static_cast<uint8_t>('{'), cflags, pool),
+                     pool, submatch);
     break;
   case '[':
-    atom = parse_bracket_expr(rem, cflags, pool);
+    atom = wrap_leaf(parse_bracket_expr(rem, cflags, pool), pool, submatch);
     break;
   case '(': {
     if (depth >= MAX_GROUP_DEPTH)
       return Error(REG_ESPACE);
     ++re_nsub;
-    ErrorOr<ExprId> inner =
-        parse_alt(rem, cflags, pool, depth + 1, re_nsub, stack);
+    if (submatch != nullptr && re_nsub > SubmatchTree::MAX_SUBEXPRS)
+      return Error(REG_ESPACE);
+    const uint16_t group_id = static_cast<uint16_t>(re_nsub);
+    ErrorOr<ParsedNode> inner =
+        parse_alt(rem, cflags, pool, submatch, depth + 1, re_nsub, stack);
     if (!inner.has_value())
       return inner;
     if (!rem.starts_with(')'))
       return Error(REG_EPAREN);
     rem.remove_prefix(1);
-    atom = inner;
+    if (submatch != nullptr) {
+      ErrorOr<SubmatchId> gnode = submatch->make_group(group_id, inner->sub);
+      if (!gnode.has_value())
+        return Error(gnode.error());
+      atom = ParsedNode{inner->expr, *gnode};
+    } else {
+      atom = inner;
+    }
     break;
   }
   case ')':
     // At depth 0, unmatched ')' is treated as a literal character per
     // POSIX.1-2024 9.4.3.  At depth > 0, parse_concat stops before ')'.
-    atom = emit_char_lit(static_cast<uint8_t>(')'), cflags, pool);
+    atom = wrap_leaf(emit_char_lit(static_cast<uint8_t>(')'), cflags, pool),
+                     pool, submatch);
     break;
   default:
-    atom = emit_char_lit(static_cast<uint8_t>(c), cflags, pool);
+    atom = wrap_leaf(emit_char_lit(static_cast<uint8_t>(c), cflags, pool), pool,
+                     submatch);
     break;
   }
 
@@ -370,31 +415,61 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
     return atom;
   if (rem.starts_with('*')) {
     rem.remove_prefix(1);
-    return pool.make_star(*atom);
+    ErrorOr<ExprId> er = pool.make_star(atom->expr);
+    if (!er.has_value())
+      return Error(er.error());
+    SubmatchId sid = INVALID_SUBMATCH_ID;
+    if (submatch != nullptr) {
+      ErrorOr<SubmatchId> sr = submatch->make_repeat(atom->sub, 0, REPEAT_INF);
+      if (!sr.has_value())
+        return Error(sr.error());
+      sid = *sr;
+    }
+    return ParsedNode{*er, sid};
   }
   // Push r and Star(r) separately rather than Repeat(r, 1, REPEAT_INF) so
   // right-to-left folding links r and r* directly into the enclosing Concat
   // spine without an extra intermediate Concat(r, r*) node when r is itself a
-  // Concat (e.g. (ab)+c folds into a . (b . ((ab)* . c))).
+  // Concat (e.g. (ab)+c folds into a . (b . ((ab)* . c))).  SubmatchTree keeps
+  // a single Repeat(r, 1, REPEAT_INF) node so groups inside r are not cloned.
   if (rem.starts_with('+')) {
     rem.remove_prefix(1);
-    ErrorOr<ExprId> star = pool.make_star(*atom);
-    if (star.has_value())
-      prefix_atom = *atom;
-    return star;
+    ErrorOr<ExprId> star = pool.make_star(atom->expr);
+    if (!star.has_value())
+      return Error(star.error());
+    prefix_atom = atom->expr;
+    SubmatchId sid = INVALID_SUBMATCH_ID;
+    if (submatch != nullptr) {
+      ErrorOr<SubmatchId> sr = submatch->make_repeat(atom->sub, 1, REPEAT_INF);
+      if (!sr.has_value())
+        return Error(sr.error());
+      sid = *sr;
+    }
+    return ParsedNode{*star, sid};
   }
   if (rem.starts_with('?')) {
     rem.remove_prefix(1);
-    return pool.make_alt(EMPTY_STR_ID, *atom);
+    ErrorOr<ExprId> er = pool.make_alt(EMPTY_STR_ID, atom->expr);
+    if (!er.has_value())
+      return Error(er.error());
+    SubmatchId sid = INVALID_SUBMATCH_ID;
+    if (submatch != nullptr) {
+      ErrorOr<SubmatchId> sr = submatch->make_repeat(atom->sub, 0, 1);
+      if (!sr.has_value())
+        return Error(sr.error());
+      sid = *sr;
+    }
+    return ParsedNode{*er, sid};
   }
   if (rem.size() >= 2 && rem[0] == '{' && internal::isdigit(rem[1]))
-    return parse_repeat_bounds(rem, *atom, pool, prefix_atom);
+    return parse_repeat_bounds(rem, *atom, pool, submatch, prefix_atom);
   return atom;
 }
 
-// Shared stack of parsed ExprId nodes across recursive parse_alt and
-// parse_concat frames.  Keeps a 64-element (256-byte) inline buffer on the
-// top-level parse_ere frame, spilling to the heap only for larger patterns.
+// Shared stack of parsed nodes across recursive parse_alt and parse_concat
+// frames.  Keeps a 64-element (256-byte) inline ExprId buffer on the top-level
+// parse_ere frame, spilling to the heap only for larger patterns, and allocates
+// parallel SubmatchId storage only when building a SubmatchTree.
 // TODO: Replace ParsedAtomStack with an AllocChecker-backed SmallVector once
 // available in src/__support/CPP/.
 struct ParsedAtomStack {
@@ -402,15 +477,18 @@ struct ParsedAtomStack {
   cpp::array<ExprId, INLINE_ATOM_COUNT> inline_atoms{};
   cpp::unique_ptr<ExprId[]> heap_atoms;
   cpp::span<ExprId> atoms{inline_atoms};
+  cpp::unique_ptr<SubmatchId[]> sub_atoms;
+  size_t sub_cap = 0;
   size_t count = 0;
+  bool track_sub = false;
 
-  ParsedAtomStack() = default;
+  explicit ParsedAtomStack(bool with_sub) : track_sub(with_sub) {}
   // `atoms` may point into `inline_atoms`, so the implicit move operations
   // would leave the destination pointing into the source.
   ParsedAtomStack(ParsedAtomStack &&) = delete;
   ParsedAtomStack &operator=(ParsedAtomStack &&) = delete;
 
-  bool push(ExprId id) {
+  bool push(ParsedNode node) {
     if (count >= ExprPool::MAX_NODE_LIMIT)
       return false;
     if (count == atoms.size()) {
@@ -423,34 +501,55 @@ struct ParsedAtomStack {
       heap_atoms = new_atoms.take_unique();
       atoms = cpp::span<ExprId>(heap_atoms.get(), new_cap);
     }
-    atoms[count] = id;
+    if (track_sub && count == sub_cap) {
+      size_t new_cap = sub_cap == 0 ? INLINE_ATOM_COUNT : sub_cap * 2;
+      auto new_subs = make_unique_for_overwrite<SubmatchId[]>(new_cap);
+      if (!new_subs)
+        return false;
+      for (size_t i = 0; i < count; ++i)
+        new_subs[i] = sub_atoms[i];
+      sub_atoms = new_subs.take_unique();
+      sub_cap = new_cap;
+    }
+    atoms[count] = node.expr;
+    if (track_sub)
+      sub_atoms[count] = node.sub;
     ++count;
     return true;
   }
 
-  ExprId pop() {
+  SubmatchId sub_at(size_t idx) const {
+    LIBC_ASSERT(track_sub && idx < count);
+    return sub_atoms[idx];
+  }
+
+  ParsedNode pop() {
     LIBC_ASSERT(count > 0);
     --count;
-    return atoms[count];
+    return ParsedNode{atoms[count],
+                      track_sub ? sub_atoms[count] : INVALID_SUBMATCH_ID};
   }
 };
 
 // Parses a single concatenation branch (sequence of quantified atoms).
-ErrorOr<ExprId> parse_concat(cpp::string_view &rem, int cflags, ExprPool &pool,
-                             size_t depth, size_t &re_nsub,
-                             ParsedAtomStack &stack) {
+ErrorOr<ParsedNode> parse_concat(cpp::string_view &rem, int cflags,
+                                 ExprPool &pool, SubmatchTree *submatch,
+                                 size_t depth, size_t &re_nsub,
+                                 ParsedAtomStack &stack) {
   // Collect quantified atoms for this branch on the shared stack, then fold
-  // right-to-left so non-Concat atoms link in O(1) without re-association.
+  // SubmatchTree left-to-right (POSIX left-associative) and ExprPool
+  // right-to-left (right-associative canonical form).
+  const size_t base = stack.count;
   size_t atom_count = 0;
   while (!rem.empty() && !rem.starts_with('|') &&
          !(depth > 0 && rem.starts_with(')'))) {
     ExprId prefix_atom = INVALID_EXPR_ID;
-    ErrorOr<ExprId> atom = parse_quantified_atom(rem, cflags, pool, depth,
-                                                 re_nsub, stack, prefix_atom);
+    ErrorOr<ParsedNode> atom = parse_quantified_atom(
+        rem, cflags, pool, submatch, depth, re_nsub, stack, prefix_atom);
     if (!atom.has_value())
       return atom;
     if (prefix_atom != INVALID_EXPR_ID) {
-      if (!stack.push(prefix_atom))
+      if (!stack.push({prefix_atom, INVALID_SUBMATCH_ID}))
         return Error(REG_ESPACE);
       ++atom_count;
     }
@@ -459,26 +558,49 @@ ErrorOr<ExprId> parse_concat(cpp::string_view &rem, int cflags, ExprPool &pool,
     ++atom_count;
   }
 
+  SubmatchId sub_acc = INVALID_SUBMATCH_ID;
+  if (submatch != nullptr) {
+    for (size_t i = base; i < base + atom_count; ++i) {
+      const SubmatchId sid = stack.sub_at(i);
+      if (sid == INVALID_SUBMATCH_ID)
+        continue;
+      if (sub_acc == INVALID_SUBMATCH_ID) {
+        sub_acc = sid;
+      } else {
+        ErrorOr<SubmatchId> merged = submatch->make_concat(sub_acc, sid);
+        if (!merged.has_value())
+          return Error(merged.error());
+        sub_acc = *merged;
+      }
+    }
+    if (sub_acc == INVALID_SUBMATCH_ID) {
+      ErrorOr<SubmatchId> empty_sub = submatch->make_empty_str();
+      if (!empty_sub.has_value())
+        return Error(empty_sub.error());
+      sub_acc = *empty_sub;
+    }
+  }
+
   ErrorOr<ExprId> acc = pool.empty_str();
   if (!acc.has_value())
-    return acc;
+    return Error(acc.error());
   for (; atom_count > 0; --atom_count) {
-    acc = pool.make_concat(stack.pop(), *acc);
+    acc = pool.make_concat(stack.pop().expr, *acc);
     if (!acc.has_value())
-      return acc;
+      return Error(acc.error());
   }
-  return acc;
+  return ParsedNode{*acc, sub_acc};
 }
 
 // Parses an alternation expression (branches separated by '|').
-ErrorOr<ExprId> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
-                          size_t depth, size_t &re_nsub,
-                          ParsedAtomStack &stack) {
+ErrorOr<ParsedNode> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
+                              SubmatchTree *submatch, size_t depth,
+                              size_t &re_nsub, ParsedAtomStack &stack) {
   if (rem.starts_with('|'))
     return Error(REG_BADPAT);
 
-  ErrorOr<ExprId> first =
-      parse_concat(rem, cflags, pool, depth, re_nsub, stack);
+  ErrorOr<ParsedNode> first =
+      parse_concat(rem, cflags, pool, submatch, depth, re_nsub, stack);
   if (!first.has_value() || !rem.starts_with('|'))
     return first;
   if (!stack.push(*first))
@@ -491,8 +613,8 @@ ErrorOr<ExprId> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
         (depth > 0 && rem.starts_with(')')))
       return Error(REG_BADPAT);
 
-    ErrorOr<ExprId> branch =
-        parse_concat(rem, cflags, pool, depth, re_nsub, stack);
+    ErrorOr<ParsedNode> branch =
+        parse_concat(rem, cflags, pool, submatch, depth, re_nsub, stack);
     if (!branch.has_value())
       return branch;
     if (!stack.push(*branch))
@@ -501,23 +623,36 @@ ErrorOr<ExprId> parse_alt(cpp::string_view &rem, int cflags, ExprPool &pool,
   }
 
   // Fold alternation branches right-to-left so right-associative sorted
-  // make_alt stays O(1) per branch without orphaned spine nodes.
+  // make_alt stays O(1) per branch and SubmatchTree preserves left-to-right
+  // branch priority order.
   ErrorOr<ExprId> acc = EMPTY_SET_ID;
+  SubmatchId sub_acc = INVALID_SUBMATCH_ID;
   for (; branch_count > 0; --branch_count) {
-    acc = pool.make_alt(stack.pop(), *acc);
+    ParsedNode item = stack.pop();
+    acc = pool.make_alt(item.expr, *acc);
     if (!acc.has_value())
-      return acc;
+      return Error(acc.error());
+    if (submatch != nullptr) {
+      if (sub_acc == INVALID_SUBMATCH_ID) {
+        sub_acc = item.sub;
+      } else {
+        ErrorOr<SubmatchId> merged = submatch->make_alt(item.sub, sub_acc);
+        if (!merged.has_value())
+          return Error(merged.error());
+        sub_acc = *merged;
+      }
+    }
   }
-  return acc;
+  return ParsedNode{*acc, sub_acc};
 }
 
 } // namespace
 
 // Top-level entry point: parses an ERE pattern starting from alternation at
-// depth 0 and optionally returns the total count of parenthesized
-// subexpressions.
+// depth 0, optionally returning the parenthesised subexpression count and
+// populating out_submatch.
 ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags, ExprPool &pool,
-                          size_t *out_re_nsub) {
+                          size_t *out_re_nsub, SubmatchTree *out_submatch) {
   if (cflags & REG_NOSPEC) {
     if (out_re_nsub != nullptr)
       *out_re_nsub = 0;
@@ -541,14 +676,16 @@ ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags, ExprPool &pool,
 
   cpp::string_view rem = pattern;
   size_t re_nsub = 0;
-  ParsedAtomStack stack;
-  ErrorOr<ExprId> res =
-      parse_alt(rem, cflags, pool, /*depth=*/0, re_nsub, stack);
+  ParsedAtomStack stack(out_submatch != nullptr);
+  ErrorOr<ParsedNode> res =
+      parse_alt(rem, cflags, pool, out_submatch, /*depth=*/0, re_nsub, stack);
   if (!res.has_value())
-    return res;
+    return Error(res.error());
   if (out_re_nsub != nullptr)
     *out_re_nsub = re_nsub;
-  return res;
+  if (out_submatch != nullptr)
+    out_submatch->set_root(res->sub, re_nsub);
+  return res->expr;
 }
 
 } // namespace regex

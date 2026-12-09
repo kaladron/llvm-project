@@ -37,15 +37,7 @@ namespace {
 // Computes the active AnchorKind bitmask at boundary position pos in input.
 constexpr uint8_t ctx_at(cpp::string_view input, size_t pos, int cflags,
                          int eflags) {
-  LIBC_ASSERT(pos <= input.size());
-  uint8_t ctx = ANCHOR_NONE;
-  if ((pos == 0 && !(eflags & REG_NOTBOL)) ||
-      (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n'))
-    ctx |= ANCHOR_BOL;
-  if ((pos == input.size() && !(eflags & REG_NOTEOL)) ||
-      (pos < input.size() && (cflags & REG_NEWLINE) && input[pos] == '\n'))
-    ctx |= ANCHOR_EOL;
-  return ctx;
+  return anchor_ctx_at(input, pos, cflags, eflags);
 }
 
 // Swaps ANCHOR_BOL and ANCHOR_EOL bits when reversing direction.

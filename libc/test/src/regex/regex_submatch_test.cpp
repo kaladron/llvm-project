@@ -17,6 +17,9 @@
 #include "hdr/types/regoff_t.h"
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/scope.h"
+#include "src/__support/CPP/string_view.h"
+#include "src/__support/regex/regex_expr_pool.h"
+#include "src/__support/regex/regex_parser.h"
 #include "src/regex/regcomp.h"
 #include "src/regex/regexec.h"
 #include "src/regex/regfree.h"
@@ -150,35 +153,123 @@ TEST(LlvmLibcRegexSubmatchTest, AnchorsNewlineAndEflags) {
             REG_NOMATCH);
 }
 
-TEST(LlvmLibcRegexSubmatchTest, SubgroupGuardFailsClosed) {
-  // Whole-match span (nmatch == 1) works even when the pattern has groups.
-  regex_t grouped{};
-  ASSERT_EQ(LIBC_NAMESPACE::regcomp(&grouped, "key=([a-z]+)", REG_EXTENDED), 0);
-  scope_exit free_grouped([&grouped] { LIBC_NAMESPACE::regfree(&grouped); });
-  ASSERT_EQ(grouped.re_nsub, size_t(1));
+TEST(LlvmLibcRegexSubmatchTest, SubgroupCaptureAndRepeatedGuard) {
+  // ExprPool must remain 100% group-free: a(((b)))c has identical pool size
+  // to abc.
+  {
+    LIBC_NAMESPACE::regex::ExprPool grouped_pool;
+    LIBC_NAMESPACE::regex::ExprPool plain_pool;
+    auto g = LIBC_NAMESPACE::regex::parse_ere(
+        LIBC_NAMESPACE::cpp::string_view("a(((b)))c"), REG_EXTENDED,
+        grouped_pool);
+    auto p = LIBC_NAMESPACE::regex::parse_ere(
+        LIBC_NAMESPACE::cpp::string_view("abc"), REG_EXTENDED, plain_pool);
+    ASSERT_TRUE(g.has_value());
+    ASSERT_TRUE(p.has_value());
+    EXPECT_EQ(grouped_pool.size(), plain_pool.size());
+  }
 
-  regmatch_t pm1[1] = {{-9, -9}};
-  EXPECT_EQ(LIBC_NAMESPACE::regexec(&grouped, "x key=abc y", 1, pm1, 0), 0);
-  EXPECT_EQ(pm1[0].rm_so, regoff_t(2));
-  EXPECT_EQ(pm1[0].rm_eo, regoff_t(9));
+  // Non-repeating subgroup capture populates pmatch[1..k] cleanly.
+  {
+    regex_t grouped{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&grouped, "key=([a-z]+)", REG_EXTENDED),
+              0);
+    scope_exit free_grouped([&grouped] { LIBC_NAMESPACE::regfree(&grouped); });
+    ASSERT_EQ(grouped.re_nsub, size_t(1));
 
-  // Requesting subgroup slots (nmatch > 1 && re_nsub > 0) fails closed with
-  // REG_BADPAT on match (initialising pmatch to {-1, -1}) and still returns
-  // REG_NOMATCH leaving pmatch untouched on non-match.
-  regmatch_t pm2[2] = {{10, 20}, {30, 40}};
-  EXPECT_EQ(LIBC_NAMESPACE::regexec(&grouped, "nomatch", 2, pm2, 0),
-            REG_NOMATCH);
-  EXPECT_EQ(pm2[0].rm_so, regoff_t(10));
-  EXPECT_EQ(pm2[0].rm_eo, regoff_t(20));
-  EXPECT_EQ(pm2[1].rm_so, regoff_t(30));
-  EXPECT_EQ(pm2[1].rm_eo, regoff_t(40));
+    regmatch_t pm2[2] = {{10, 20}, {30, 40}};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&grouped, "nomatch", 2, pm2, 0),
+              REG_NOMATCH);
+    EXPECT_EQ(pm2[0].rm_so, regoff_t(10));
+    EXPECT_EQ(pm2[1].rm_so, regoff_t(30));
 
-  EXPECT_EQ(LIBC_NAMESPACE::regexec(&grouped, "x key=abc y", 2, pm2, 0),
-            REG_BADPAT);
-  EXPECT_EQ(pm2[0].rm_so, regoff_t(-1));
-  EXPECT_EQ(pm2[0].rm_eo, regoff_t(-1));
-  EXPECT_EQ(pm2[1].rm_so, regoff_t(-1));
-  EXPECT_EQ(pm2[1].rm_eo, regoff_t(-1));
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&grouped, "x key=abc y", 2, pm2, 0), 0);
+    EXPECT_EQ(pm2[0].rm_so, regoff_t(2));
+    EXPECT_EQ(pm2[0].rm_eo, regoff_t(9));
+    EXPECT_EQ(pm2[1].rm_so, regoff_t(6));
+    EXPECT_EQ(pm2[1].rm_eo, regoff_t(9));
+  }
+
+  // Fixed-offset tag deduction (date pattern), adjacent groups, and nested
+  // groups.
+  {
+    regex_t date{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(
+                  &date, "^([0-9]{4})-([0-9]{2})-([0-9]{2})$", REG_EXTENDED),
+              0);
+    scope_exit free_date([&date] { LIBC_NAMESPACE::regfree(&date); });
+    regmatch_t pm[4] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&date, "2026-12-09", 4, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(10));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(4));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(5));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(7));
+    EXPECT_EQ(pm[3].rm_so, regoff_t(8));
+    EXPECT_EQ(pm[3].rm_eo, regoff_t(10));
+
+    // Passing nmatch < re_nsub + 1 fills only requested slots without touching
+    // higher caller slots.
+    regmatch_t small_pm[3] = {{99, 99}, {99, 99}, {77, 88}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&date, "2026-12-09", 2, small_pm, 0), 0);
+    EXPECT_EQ(small_pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(small_pm[1].rm_eo, regoff_t(4));
+    EXPECT_EQ(small_pm[2].rm_so, regoff_t(77));
+    EXPECT_EQ(small_pm[2].rm_eo, regoff_t(88));
+  }
+
+  // Nested groups and non-participating alternation branches reset pre-filled
+  // pmatch slots to {-1, -1}.
+  {
+    regex_t nested{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&nested, "(a(b))", REG_EXTENDED), 0);
+    scope_exit free_nested([&nested] { LIBC_NAMESPACE::regfree(&nested); });
+    regmatch_t pm[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&nested, "ab", 3, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(2));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(1));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(2));
+
+    regex_t alt_re{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&alt_re, "a(b)|c(d)", REG_EXTENDED), 0);
+    scope_exit free_alt([&alt_re] { LIBC_NAMESPACE::regfree(&alt_re); });
+    regmatch_t alt_pm[3] = {{42, 99}, {42, 99}, {42, 99}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&alt_re, "cd", 3, alt_pm, 0), 0);
+    EXPECT_EQ(alt_pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(alt_pm[0].rm_eo, regoff_t(2));
+    EXPECT_EQ(alt_pm[1].rm_so, regoff_t(-1));
+    EXPECT_EQ(alt_pm[1].rm_eo, regoff_t(-1));
+    EXPECT_EQ(alt_pm[2].rm_so, regoff_t(1));
+    EXPECT_EQ(alt_pm[2].rm_eo, regoff_t(2));
+  }
+
+  // Repeated groups fail closed with REG_BADPAT when requested (CL 17 guard),
+  // while nmatch == 1 or requesting only an earlier non-repeating group
+  // succeeds.
+  {
+    regex_t rep{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&rep, "key=([a-z]+)+", REG_EXTENDED), 0);
+    scope_exit free_rep([&rep] { LIBC_NAMESPACE::regfree(&rep); });
+    regmatch_t pm1[1] = {{-9, -9}};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&rep, "key=abc", 1, pm1, 0), 0);
+    EXPECT_EQ(pm1[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm1[0].rm_eo, regoff_t(7));
+
+    regmatch_t pm2[2] = {{1, 2}, {3, 4}};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&rep, "key=abc", 2, pm2, 0), REG_BADPAT);
+    EXPECT_EQ(pm2[0].rm_so, regoff_t(-1));
+    EXPECT_EQ(pm2[1].rm_so, regoff_t(-1));
+
+    regex_t mixed{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&mixed, "([a-z]+):(b)+", REG_EXTENDED),
+              0);
+    scope_exit free_mixed([&mixed] { LIBC_NAMESPACE::regfree(&mixed); });
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&mixed, "foo:bb", 2, pm2, 0), 0);
+    EXPECT_EQ(pm2[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm2[1].rm_eo, regoff_t(3));
+  }
 
   // Groupless pattern with nmatch > 1 fills pmatch[0] and sets trailing slots
   // to {-1, -1}.

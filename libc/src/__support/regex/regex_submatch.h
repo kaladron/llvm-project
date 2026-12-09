@@ -1,0 +1,151 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+///
+/// \file
+/// Parse tree and span-restricted POSIX submatch extraction interface.
+///
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_SUBMATCH_H
+#define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_SUBMATCH_H
+
+#include "hdr/stdint_proxy.h"
+#include "hdr/types/regmatch_t.h"
+#include "hdr/types/regoff_t.h"
+#include "hdr/types/size_t.h"
+#include "src/__support/CPP/bitset.h"
+#include "src/__support/CPP/span.h"
+#include "src/__support/CPP/string_view.h"
+#include "src/__support/CPP/unique_ptr.h"
+#include "src/__support/error_or.h"
+#include "src/__support/libc_assert.h"
+#include "src/__support/macros/config.h"
+#include "src/__support/regex/regex_ast.h"
+#include "src/__support/regex/regex_expr_pool.h"
+
+namespace LIBC_NAMESPACE_DECL {
+namespace regex {
+
+/// Index of a node inside SubmatchTree.
+using SubmatchId = uint32_t;
+inline constexpr SubmatchId INVALID_SUBMATCH_ID = UINT32_MAX;
+
+/// Sentinel fixed_len indicating a variable-length or group-branching subtree.
+inline constexpr uint16_t VARIABLE_LEN = 0xFFFF;
+
+/// Kind of node in the un-normalised submatch parse tree.
+enum class SubmatchKind : uint8_t {
+  EmptySet,
+  EmptyStr,
+  Literal,
+  ByteSet,
+  Anchor,
+  Concat,
+  Alt,
+  Repeat,
+  Group,
+};
+
+/// A 16-byte node in the immutable Gen-0 submatch parse tree.
+struct SubmatchNode {
+  static constexpr uint8_t FLAG_CAN_MATCH_EMPTY = 1u << 0;
+
+  SubmatchKind kind = SubmatchKind::EmptyStr;
+  uint8_t flags = 0;
+  uint16_t fixed_len = VARIABLE_LEN;
+  /// 1-based inclusive range of capturing groups inside this subtree (0 if
+  /// none), allowing O(k) range resets on skipped branches and loop re-entry.
+  uint16_t group_first = 0;
+  uint16_t group_last = 0;
+  /// Primary payload: left / body / byte_set_id / (lo | hi<<8) / anchor_mask.
+  uint32_t a = 0;
+  /// Secondary payload: right / (min | max<<16) / 1-based group_id.
+  uint32_t b = 0;
+
+  constexpr bool can_match_empty() const {
+    return (flags & FLAG_CAN_MATCH_EMPTY) != 0;
+  }
+  constexpr bool has_groups() const { return group_first != 0; }
+  constexpr uint8_t lit_lo() const { return static_cast<uint8_t>(a & 0xFFu); }
+  constexpr uint8_t lit_hi() const {
+    return static_cast<uint8_t>((a >> 8) & 0xFFu);
+  }
+  constexpr uint16_t rep_min() const {
+    return static_cast<uint16_t>(b & 0xFFFFu);
+  }
+  constexpr uint16_t rep_max() const {
+    return static_cast<uint16_t>((b >> 16) & 0xFFFFu);
+  }
+};
+static_assert(sizeof(SubmatchNode) == 16, "SubmatchNode must remain 16 bytes");
+
+/// Immutable parse tree preserving group boundaries, left-associative
+/// concatenation, and repetition bounds for span-restricted submatch capture.
+/// Built only when REG_NOSUB is not set and discarded if re_nsub == 0.
+class SubmatchTree {
+  cpp::unique_ptr<SubmatchNode[]> nodes;
+  size_t node_count = 0;
+  size_t node_capacity = 0;
+  SubmatchId root_id = INVALID_SUBMATCH_ID;
+  size_t nsub = 0;
+  // Tracks groups enclosed inside a repetition with max > 1 (used by CL 17's
+  // fail-closed guard until CL 18 enables repeated-group extraction).
+  cpp::bitset<1025> repeated_groups{};
+
+  ErrorOr<SubmatchId> add_node(SubmatchNode node);
+
+public:
+  /// Maximum capturing groups allowed when REG_NOSUB is not set.
+  static constexpr size_t MAX_SUBEXPRS = 1024;
+  /// Maximum parse-tree nodes allowed in SubmatchTree.
+  static constexpr size_t MAX_NODES = 16384;
+
+  constexpr SubmatchTree() = default;
+  SubmatchTree(SubmatchTree &&) = delete;
+  SubmatchTree &operator=(SubmatchTree &&) = delete;
+
+  size_t size() const { return node_count; }
+  size_t num_groups() const { return nsub; }
+  SubmatchId root() const { return root_id; }
+  void set_root(SubmatchId id, size_t total_groups) {
+    root_id = id;
+    nsub = total_groups;
+  }
+
+  const SubmatchNode &get(SubmatchId id) const {
+    LIBC_ASSERT(id < node_count);
+    return nodes[id];
+  }
+
+  bool is_group_repeated(size_t group_id) const {
+    return group_id <= MAX_SUBEXPRS && repeated_groups.test(group_id);
+  }
+
+  ErrorOr<SubmatchId> make_empty_str();
+  ErrorOr<SubmatchId> make_leaf_from_expr(ExprId id, const ExprPool &pool);
+  ErrorOr<SubmatchId> make_concat(SubmatchId left, SubmatchId right);
+  ErrorOr<SubmatchId> make_alt(SubmatchId left, SubmatchId right);
+  ErrorOr<SubmatchId> make_repeat(SubmatchId body, uint16_t min, uint16_t max);
+  ErrorOr<SubmatchId> make_group(uint16_t group_id, SubmatchId body);
+};
+
+/// Populates pmatch[1 .. min(pmatch.size() - 1, tree.num_groups())] with
+/// POSIX leftmost-longest / Okui-Suzuki subexpression offsets for the already
+/// confirmed whole-match slice [span.start, span.end) within input.
+///
+/// Reads only immutable Gen-0 tree/pool data and uses caller-local scratch
+/// buffers bounded at 256 KiB so it can run outside any exclusive write lock.
+MatchResult extract_submatches(const SubmatchTree &tree, const ExprPool &pool,
+                               cpp::string_view input, MatchSpan span,
+                               regoff_t base_offset, int cflags, int eflags,
+                               cpp::span<regmatch_t> pmatch);
+
+} // namespace regex
+} // namespace LIBC_NAMESPACE_DECL
+
+#endif // LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_SUBMATCH_H
