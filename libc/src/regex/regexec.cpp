@@ -15,7 +15,6 @@
 
 #include "hdr/regex_macros.h"
 #include "hdr/types/regoff_t.h"
-#include "src/__support/CPP/algorithm.h"
 #include "src/__support/CPP/limits.h"
 #include "src/__support/CPP/mutex.h"
 #include "src/__support/CPP/span.h"
@@ -24,6 +23,7 @@
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/null_check.h"
+#include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_internal.h"
 #include "src/__support/regex/regex_matcher.h"
 #include "src/__support/regex/regex_submatch.h"
@@ -65,21 +65,7 @@ LLVM_LIBC_FUNCTION(int, regexec,
   const bool want_pmatch = nmatch > 0 && !(internal->cflags & REG_NOSUB);
   if (want_pmatch)
     LIBC_CRASH_ON_NULLPTR(pmatch);
-  // TODO: Enable repeated capturing groups in the follow-up change.  Until
-  // then, fail closed with REG_BADPAT on match whenever a requested group is
-  // enclosed inside a repetition with max > 1.
   const bool want_subgroups = want_pmatch && nmatch > 1 && preg->re_nsub > 0;
-  bool unsupported_repeated_group = false;
-  if (want_subgroups && internal->submatch) {
-    const size_t k = cpp::min(nmatch - 1, preg->re_nsub);
-    for (size_t g = 1; g <= k; ++g) {
-      if (internal->submatch->is_group_repeated(g)) {
-        unsupported_repeated_group = true;
-        break;
-      }
-    }
-  }
-  const bool need_span = want_pmatch && !unsupported_repeated_group;
 
   // POSIX requires regexec to be thread-safe across concurrent calls sharing a
   // const regex_t*.  Compute string length outside the lock, serialise access
@@ -90,8 +76,8 @@ LLVM_LIBC_FUNCTION(int, regexec,
   regex::MatchResult res = regex::MatchResult::NoMatch;
   {
     cpp::lock_guard guard(internal->lock);
-    res = need_span ? regex::match_span(*internal, input, span, match_eflags)
-                    : regex::match(*internal, input, match_eflags);
+    res = want_pmatch ? regex::match_span(*internal, input, span, match_eflags)
+                      : regex::match(*internal, input, match_eflags);
   }
   switch (res) {
   case regex::MatchResult::Match:
@@ -101,8 +87,6 @@ LLVM_LIBC_FUNCTION(int, regexec,
         pmatch[i].rm_so = -1;
         pmatch[i].rm_eo = -1;
       }
-      if (unsupported_repeated_group)
-        return REG_BADPAT;
       LIBC_ASSERT(span.start <= span.end &&
                   span.end <=
                       static_cast<size_t>(cpp::numeric_limits<regoff_t>::max() -
@@ -111,11 +95,12 @@ LLVM_LIBC_FUNCTION(int, regexec,
       pmatch[0].rm_eo = base_offset + static_cast<regoff_t>(span.end);
       if (want_subgroups && internal->submatch) {
         regex::MatchResult sub_res = regex::extract_submatches(
-            *internal->submatch, internal->pool, input, span, base_offset,
-            internal->cflags, match_eflags,
-            cpp::span<regmatch_t>(pmatch, nmatch));
-        if (sub_res == regex::MatchResult::OutOfMemory)
+            *internal->submatch, input, span, base_offset, internal->cflags,
+            match_eflags, cpp::span<regmatch_t>(pmatch, nmatch));
+        if (sub_res != regex::MatchResult::Match) {
+          LIBC_ASSERT(sub_res == regex::MatchResult::OutOfMemory);
           return REG_ESPACE;
+        }
       }
     }
     return 0;

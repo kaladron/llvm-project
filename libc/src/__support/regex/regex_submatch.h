@@ -18,7 +18,6 @@
 #include "hdr/types/regmatch_t.h"
 #include "hdr/types/regoff_t.h"
 #include "hdr/types/size_t.h"
-#include "src/__support/CPP/bitset.h"
 #include "src/__support/CPP/span.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/CPP/unique_ptr.h"
@@ -91,13 +90,17 @@ class SubmatchTree {
   cpp::unique_ptr<SubmatchNode[]> nodes;
   size_t node_count = 0;
   size_t node_capacity = 0;
+  // Immutable Gen-0 copy of ByteSets referenced by SubmatchKind::ByteSet nodes
+  // so lock-free submatch extraction never reads ExprPool::byte_sets while a
+  // concurrent regexec thread may reallocate ExprPool::byte_sets.
+  cpp::unique_ptr<ByteSet[]> byte_sets;
+  size_t byte_set_count = 0;
+  size_t byte_set_capacity = 0;
   SubmatchId root_id = INVALID_SUBMATCH_ID;
   size_t nsub = 0;
-  // Tracks groups enclosed inside a repetition with max > 1 (used by CL 17's
-  // fail-closed guard until CL 18 enables repeated-group extraction).
-  cpp::bitset<1025> repeated_groups{};
 
   ErrorOr<SubmatchId> add_node(SubmatchNode node);
+  ErrorOr<uint32_t> intern_byte_set(const ByteSet &bs);
 
 public:
   /// Maximum capturing groups allowed when REG_NOSUB is not set.
@@ -122,8 +125,9 @@ public:
     return nodes[id];
   }
 
-  bool is_group_repeated(size_t group_id) const {
-    return group_id <= MAX_SUBEXPRS && repeated_groups.test(group_id);
+  const ByteSet &get_byte_set(uint32_t id) const {
+    LIBC_ASSERT(id < byte_set_count);
+    return byte_sets[id];
   }
 
   ErrorOr<SubmatchId> make_empty_str();
@@ -138,12 +142,12 @@ public:
 /// POSIX leftmost-longest / Okui-Suzuki subexpression offsets for the already
 /// confirmed whole-match slice [span.start, span.end) within input.
 ///
-/// Reads only immutable Gen-0 tree/pool data and uses caller-local scratch
-/// buffers bounded at 256 KiB so it can run outside any exclusive write lock.
-MatchResult extract_submatches(const SubmatchTree &tree, const ExprPool &pool,
-                               cpp::string_view input, MatchSpan span,
-                               regoff_t base_offset, int cflags, int eflags,
-                               cpp::span<regmatch_t> pmatch);
+/// Self-contained and lock-free: reads only immutable Gen-0 SubmatchTree data
+/// and allocates bounded caller-local scratch buffers so it can run safely
+/// outside any lock on RegexInternal::pool.
+MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
+                               MatchSpan span, regoff_t base_offset, int cflags,
+                               int eflags, cpp::span<regmatch_t> pmatch);
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

@@ -88,7 +88,7 @@ template <typename T> struct BoundedVec {
       return true;
     if (need > max_elems)
       return false;
-    size_t new_cap = cap == 0 ? 16 : cap;
+    size_t new_cap = cap == 0 ? cpp::min<size_t>(16, max_elems) : cap;
     while (new_cap < need) {
       if (mul_overflow(new_cap, size_t(2), new_cap)) {
         new_cap = max_elems;
@@ -112,6 +112,8 @@ template <typename T> struct BoundedVec {
   }
 
   bool push(const T &v, size_t max_elems) {
+    if (len >= max_elems)
+      return false;
     if (len == cap && !reserve(len + 1, max_elems))
       return false;
     data[len] = v;
@@ -127,8 +129,14 @@ template <typename T> struct BoundedVec {
 
   void clear() { len = 0; }
   bool empty() const { return len == 0; }
-  T &operator[](size_t i) { return data[i]; }
-  const T &operator[](size_t i) const { return data[i]; }
+  T &operator[](size_t i) {
+    LIBC_ASSERT(i < len);
+    return data[i];
+  }
+  const T &operator[](size_t i) const {
+    LIBC_ASSERT(i < len);
+    return data[i];
+  }
 };
 
 // Fixed-length fast path: computes every group's offset iteratively in O(nodes)
@@ -136,6 +144,11 @@ template <typename T> struct BoundedVec {
 MatchResult extract_fixed_submatches(const SubmatchTree &tree, MatchSpan span,
                                      regoff_t base_offset,
                                      cpp::span<regmatch_t> pmatch) {
+  const size_t tracked = cpp::min(pmatch.size() - 1, tree.num_groups());
+  for (size_t g = 1; g <= tracked; ++g) {
+    pmatch[g].rm_so = -1;
+    pmatch[g].rm_eo = -1;
+  }
   struct FixedFrame {
     SubmatchId id;
     size_t offset;
@@ -328,7 +341,7 @@ struct CompileTask {
 
 // Compiles SubmatchTree into a bounded Tagged NFA iteratively.
 bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
-                          SubmatchNFA &nfa) {
+                          size_t span_len, SubmatchNFA &nfa) {
   NfaState match_st{};
   match_st.op = NfaOp::Match;
   if (!nfa.add_state(match_st, nfa.match))
@@ -351,6 +364,17 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
     rst.val = static_cast<uint32_t>(g_first) |
               (static_cast<uint32_t>(g_last) << 16);
     return nfa.add_state(rst, out_id);
+  };
+
+  auto emit_tag_open = [&](uint16_t rank, uint16_t group_id, uint16_t reset_hi,
+                           uint32_t next, uint32_t &out_id) -> bool {
+    NfaState to{};
+    to.op = NfaOp::TagOpen;
+    to.rank = rank;
+    to.out1 = next;
+    to.val = static_cast<uint32_t>(group_id) |
+             (static_cast<uint32_t>(reset_hi) << 16);
+    return nfa.add_state(to, out_id);
   };
 
   auto emit_tag_close = [&](uint16_t rank, uint16_t group_id, uint32_t next,
@@ -437,10 +461,15 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
     }
     case SubmatchKind::Concat: {
       const SubmatchNode &l = tree.get(node.a);
-      // Record a boundary close tag after any variable-length non-Group left
-      // operand so left-associative Concat maximises the left subtree's length.
+      // Pair TagOpen/TagClose around any variable-length non-Group, non-Repeat
+      // left operand so left-associative Concat maximises the left subtree's
+      // length without emitting unpaired Close events (Group and Repeat nodes
+      // already emit their own paired Open/Close tags).
+      const bool need_left_tags = l.kind != SubmatchKind::Group &&
+                                  l.kind != SubmatchKind::Repeat &&
+                                  l.fixed_len == VARIABLE_LEN;
       NfaState mid_st{};
-      if (l.kind != SubmatchKind::Group && l.fixed_len == VARIABLE_LEN) {
+      if (need_left_tags) {
         mid_st.op = NfaOp::TagClose;
         mid_st.rank = ranks[node.a];
       } else {
@@ -449,9 +478,17 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
       uint32_t mid_s = INVALID_STATE;
       if (!nfa.add_state(mid_st, mid_s))
         return false;
+      PatchSlot left_patch = task.entry_patch;
+      if (need_left_tags) {
+        uint32_t open_s = INVALID_STATE;
+        if (!emit_tag_open(ranks[node.a], 0, 0, INVALID_STATE, open_s))
+          return false;
+        task.entry_patch.apply(nfa, open_s);
+        left_patch = {open_s, false};
+      }
       if (!tasks.push({node.b, task.next_state, {mid_s, false}},
                       MAX_NFA_STATES) ||
-          !tasks.push({node.a, mid_s, task.entry_patch}, MAX_NFA_STATES))
+          !tasks.push({node.a, mid_s, left_patch}, MAX_NFA_STATES))
         return false;
       break;
     }
@@ -500,21 +537,53 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
       const SubmatchNode &body = tree.get(body_id);
       const uint16_t body_rank = ranks[body_id];
       const uint16_t min_rep = node.rep_min();
-      const uint16_t max_rep = node.rep_max();
-      const bool need_body_close =
-          body.kind != SubmatchKind::Group && body.fixed_len == VARIABLE_LEN;
+      uint16_t max_rep = node.rep_max();
+      // A non-nullable body consumes >= 1 byte per iteration, so finite upper
+      // bounds above span_len can never be reached on this matched slice.
+      if (!body.can_match_empty() && max_rep != REPEAT_INF &&
+          max_rep > min_rep) {
+        const size_t clamped = cpp::min<size_t>(max_rep, span_len);
+        max_rep = cpp::max(min_rep, static_cast<uint16_t>(clamped));
+      }
+      const bool need_body_tags = body.kind != SubmatchKind::Group &&
+                                  body.kind != SubmatchKind::Repeat &&
+                                  body.fixed_len == VARIABLE_LEN;
 
-      // Always tag the exit of the whole Repeat at rank so the entire
-      // repetition maximises its total length before individual iterations.
+      // Wrap the whole Repeat with paired TagOpen(rank)/TagClose(rank) so the
+      // entire repetition maximises its total length before individual
+      // iterations and never emits an unpaired Close event.
+      uint32_t rep_open = INVALID_STATE;
+      if (!emit_tag_open(rank, 0, 0, INVALID_STATE, rep_open))
+        return false;
+      task.entry_patch.apply(nfa, rep_open);
+      const PatchSlot inner_patch{rep_open, false};
+
       uint32_t rep_exit = INVALID_STATE;
       if (!emit_tag_close(rank, 0, task.next_state, rep_exit))
         return false;
+
+      // Helper to push a single copy of body with paired Open/Close tags when
+      // body is variable-length and neither Group nor Repeat.
+      auto push_body = [&](uint32_t next_s, PatchSlot patch) -> bool {
+        uint32_t b_next = next_s;
+        if (need_body_tags && !emit_tag_close(body_rank, 0, next_s, b_next))
+          return false;
+        PatchSlot b_patch = patch;
+        if (need_body_tags) {
+          uint32_t b_open = INVALID_STATE;
+          if (!emit_tag_open(body_rank, 0, 0, INVALID_STATE, b_open))
+            return false;
+          patch.apply(nfa, b_open);
+          b_patch = {b_open, false};
+        }
+        return tasks.push({body_id, b_next, b_patch}, MAX_NFA_STATES);
+      };
 
       if (max_rep == 0) {
         uint32_t bypass = INVALID_STATE;
         if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
           return false;
-        task.entry_patch.apply(nfa, bypass);
+        inner_patch.apply(nfa, bypass);
         break;
       }
 
@@ -529,12 +598,8 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
         if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
           return false;
         nfa.states[sp_s].out2 = bypass;
-        task.entry_patch.apply(nfa, sp_s);
-        uint32_t body_next = rep_exit;
-        if (need_body_close &&
-            !emit_tag_close(body_rank, 0, rep_exit, body_next))
-          return false;
-        if (!tasks.push({body_id, body_next, {sp_s, false}}, MAX_NFA_STATES))
+        inner_patch.apply(nfa, sp_s);
+        if (!push_body(rep_exit, {sp_s, false}))
           return false;
         break;
       }
@@ -591,12 +656,7 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
             return false;
         }
 
-        uint32_t body_next = body_exit;
-        if (need_body_close &&
-            !emit_tag_close(body_rank, 0, body_exit, body_next))
-          return false;
-        if (!tasks.push({body_id, body_next, {body_join, false}},
-                        MAX_NFA_STATES))
+        if (!push_body(body_exit, {body_join, false}))
           return false;
 
         if (min_rep == 0) {
@@ -638,19 +698,13 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
             if (!nfa.add_state(exit_chk, exit_s))
               return false;
 
-            uint32_t body_next = exit_s;
-            if (need_body_close &&
-                !emit_tag_close(body_rank, 0, exit_s, body_next))
-              return false;
-
             NfaState enter_st{};
             enter_st.op = NfaOp::IterEnter;
             enter_st.rank = rank;
             enter_st.aux = is_first ? 1 : 0;
             if (!nfa.add_state(enter_st, iter_entry))
               return false;
-            if (!tasks.push({body_id, body_next, {iter_entry, false}},
-                            MAX_NFA_STATES))
+            if (!push_body(exit_s, {iter_entry, false}))
               return false;
           } else {
             uint32_t after_iter = rep_exit;
@@ -663,16 +717,11 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
               if (!nfa.add_state(sp_next, after_iter))
                 return false;
             }
-            uint32_t body_next = after_iter;
-            if (need_body_close &&
-                !emit_tag_close(body_rank, 0, after_iter, body_next))
-              return false;
             NfaState join_st{};
             join_st.op = NfaOp::Jump;
             if (!nfa.add_state(join_st, iter_entry))
               return false;
-            if (!tasks.push({body_id, body_next, {iter_entry, false}},
-                            MAX_NFA_STATES))
+            if (!push_body(after_iter, {iter_entry, false}))
               return false;
           }
           next_opt = iter_entry;
@@ -700,13 +749,8 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
           (max_rep == REPEAT_INF && min_rep == 1) ? 0 : min_rep;
       uint32_t cur_next = tail_entry;
       for (uint16_t k = mandatory_count; k > 0; --k) {
-        uint32_t body_next = cur_next;
-        if (need_body_close &&
-            !emit_tag_close(body_rank, 0, cur_next, body_next))
-          return false;
         if (k == 1) {
-          if (!tasks.push({body_id, body_next, task.entry_patch},
-                          MAX_NFA_STATES))
+          if (!push_body(cur_next, inner_patch))
             return false;
           cur_next = INVALID_STATE;
         } else {
@@ -715,14 +759,13 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
           uint32_t join_s = INVALID_STATE;
           if (!nfa.add_state(join_st, join_s))
             return false;
-          if (!tasks.push({body_id, body_next, {join_s, false}},
-                          MAX_NFA_STATES))
+          if (!push_body(cur_next, {join_s, false}))
             return false;
           cur_next = join_s;
         }
       }
       if (mandatory_count == 0)
-        task.entry_patch.apply(nfa, tail_entry);
+        inner_patch.apply(nfa, tail_entry);
       break;
     }
     }
@@ -730,11 +773,58 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
   return nfa.start != INVALID_STATE;
 }
 
+// Strict weak ordering on HNode events for compare_histories:
+//   1. Subexpression Open/Close (0) before AltLeft/AltRight tie-breakers (1).
+//   2. Smaller pre-order AST rank first.
+//   3. Larger reverse-walk sequence index (stored in parent) first, placing
+//      earlier chronological events before later ones.
+bool hnode_cmp_less(const HNode &a, const HNode &b) {
+  const bool a_alt =
+      a.kind == HEventKind::AltLeft || a.kind == HEventKind::AltRight;
+  const bool b_alt =
+      b.kind == HEventKind::AltLeft || b.kind == HEventKind::AltRight;
+  if (a_alt != b_alt)
+    return !a_alt;
+  if (a.rank != b.rank)
+    return a.rank < b.rank;
+  return a.parent > b.parent;
+}
+
+// Iterative in-place heapsort (O(n log n) worst-case, O(1) stack).
+void sort_hnodes(BoundedVec<HNode> &v) {
+  const size_t n = v.len;
+  if (n < 2)
+    return;
+  auto sift_down = [&](size_t start, size_t end) {
+    size_t root = start;
+    while (root * 2 + 1 < end) {
+      size_t child = root * 2 + 1;
+      size_t swap_idx = root;
+      if (hnode_cmp_less(v[swap_idx], v[child]))
+        swap_idx = child;
+      if (child + 1 < end && hnode_cmp_less(v[swap_idx], v[child + 1]))
+        swap_idx = child + 1;
+      if (swap_idx == root)
+        return;
+      cpp::swap(v[root], v[swap_idx]);
+      root = swap_idx;
+    }
+  };
+  for (size_t start = n / 2; start > 0; --start)
+    sift_down(start - 1, n);
+  for (size_t end = n; end > 1; --end) {
+    cpp::swap(v[0], v[end - 1]);
+    sift_down(0, end - 1);
+  }
+}
+
 // Compares two Okui-Suzuki histories h1 and h2 that converged at the same NFA
 // state and byte offset.  Returns < 0 if h1 has higher POSIX priority, > 0 if
-// h2 has higher priority, or 0 if identical.
-int compare_histories(int32_t h1, int32_t h2, const BoundedVec<HNode> &arena,
-                      BoundedVec<HNode> &seq1, BoundedVec<HNode> &seq2) {
+// h2 has higher priority, 0 if identical, or REG_ESPACE on scratch exhaustion.
+ErrorOr<int> compare_histories(int32_t h1, int32_t h2,
+                               const BoundedVec<HNode> &arena,
+                               BoundedVec<HNode> &seq1,
+                               BoundedVec<HNode> &seq2) {
   if (h1 == h2)
     return 0;
 
@@ -751,146 +841,120 @@ int compare_histories(int32_t h1, int32_t h2, const BoundedVec<HNode> &arena,
   }
   const int32_t lca = a;
 
+  // Collect events above lca, reusing the unused parent slot to record reverse
+  // walk order (larger value = chronologically earlier event).
   seq1.clear();
+  int32_t rev_idx = 0;
   for (int32_t cur = h1; cur != lca;
        cur = arena[static_cast<size_t>(cur)].parent) {
-    const HNode &n = arena[static_cast<size_t>(cur)];
+    HNode n = arena[static_cast<size_t>(cur)];
     if (n.kind != HEventKind::IterFirst && n.kind != HEventKind::IterNext) {
+      n.parent = rev_idx;
+      ++rev_idx;
       if (!seq1.push(n, MAX_HNODES))
-        return 0;
+        return Error(REG_ESPACE);
     }
   }
   seq2.clear();
+  rev_idx = 0;
   for (int32_t cur = h2; cur != lca;
        cur = arena[static_cast<size_t>(cur)].parent) {
-    const HNode &n = arena[static_cast<size_t>(cur)];
+    HNode n = arena[static_cast<size_t>(cur)];
     if (n.kind != HEventKind::IterFirst && n.kind != HEventKind::IterNext) {
+      n.parent = rev_idx;
+      ++rev_idx;
       if (!seq2.push(n, MAX_HNODES))
-        return 0;
+        return Error(REG_ESPACE);
     }
   }
 
-  // Reverse into forward chronological order (oldest event after LCA first).
-  for (size_t i = 0; i < seq1.len / 2; ++i)
-    cpp::swap(seq1[i], seq1[seq1.len - 1 - i]);
-  for (size_t i = 0; i < seq2.len / 2; ++i)
-    cpp::swap(seq2[i], seq2[seq2.len - 1 - i]);
+  // Sort both sequences by (is_alt, rank, chronological_order) so a single
+  // O(L1 + L2) merge walk finds the smallest differing pre-order AST rank
+  // (Open/Close first, then AltLeft/AltRight tie-breaker).
+  sort_hnodes(seq1);
+  sort_hnodes(seq2);
 
-  // First pass: compare subexpression Open/Close events at the smallest
-  // differing pre-order AST rank (parent < left child < right child).
-  uint16_t best_rank = INVALID_RANK;
-  int best_cmp = 0;
+  size_t i1 = 0;
+  size_t i2 = 0;
+  while (i1 < seq1.len || i2 < seq2.len) {
+    const bool has1_any = i1 < seq1.len;
+    const bool has2_any = i2 < seq2.len;
+    const bool alt1 = has1_any && (seq1[i1].kind == HEventKind::AltLeft ||
+                                   seq1[i1].kind == HEventKind::AltRight);
+    const bool alt2 = has2_any && (seq2[i2].kind == HEventKind::AltLeft ||
+                                   seq2[i2].kind == HEventKind::AltRight);
+    bool cur_alt = false;
+    uint16_t cur_rank = INVALID_RANK;
+    if (has1_any && has2_any) {
+      if (alt1 != alt2) {
+        cur_alt = !alt1 ? alt1 : alt2;
+        cur_rank = !alt1 ? seq1[i1].rank : seq2[i2].rank;
+      } else {
+        cur_alt = alt1;
+        cur_rank = cpp::min(seq1[i1].rank, seq2[i2].rank);
+      }
+    } else if (has1_any) {
+      cur_alt = alt1;
+      cur_rank = seq1[i1].rank;
+    } else {
+      cur_alt = alt2;
+      cur_rank = seq2[i2].rank;
+    }
 
-  auto check_rank = [&](uint16_t r) {
-    if (r >= best_rank)
-      return;
-    size_t i1 = 0;
-    size_t i2 = 0;
+    auto matches_key = [&](const BoundedVec<HNode> &seq, size_t idx) {
+      if (idx >= seq.len)
+        return false;
+      const bool is_alt = seq[idx].kind == HEventKind::AltLeft ||
+                          seq[idx].kind == HEventKind::AltRight;
+      return is_alt == cur_alt && seq[idx].rank == cur_rank;
+    };
+
     while (true) {
-      while (i1 < seq1.len &&
-             (seq1[i1].rank != r || (seq1[i1].kind != HEventKind::Open &&
-                                     seq1[i1].kind != HEventKind::Close)))
-        ++i1;
-      while (i2 < seq2.len &&
-             (seq2[i2].rank != r || (seq2[i2].kind != HEventKind::Open &&
-                                     seq2[i2].kind != HEventKind::Close)))
-        ++i2;
-      const bool has1 = i1 < seq1.len;
-      const bool has2 = i2 < seq2.len;
-      if (!has1 && !has2)
-        return;
-      if (has1 && has2) {
-        const HNode &e1 = seq1[i1];
-        const HNode &e2 = seq2[i2];
-        if (e1.kind == e2.kind && e1.pos == e2.pos) {
+      const bool h1_in = matches_key(seq1, i1);
+      const bool h2_in = matches_key(seq2, i2);
+      if (!h1_in && !h2_in)
+        break;
+      if (!cur_alt) {
+        if (h1_in && h2_in) {
+          const HNode &e1 = seq1[i1];
+          const HNode &e2 = seq2[i2];
+          if (e1.kind == e2.kind && e1.pos == e2.pos) {
+            ++i1;
+            ++i2;
+            continue;
+          }
+          if (e1.kind == HEventKind::Close && e2.kind == HEventKind::Close)
+            return (e1.pos > e2.pos) ? -1 : 1;
+          if (e1.kind == HEventKind::Open && e2.kind == HEventKind::Open)
+            return (e1.pos < e2.pos) ? -1 : 1;
+          // One side closed an already-open subexpression while the other
+          // opened it: still-open wins over early close.
+          return (e1.kind == HEventKind::Close) ? 1 : -1;
+        }
+        // Exactly one side has a remaining event at rank cur_rank:
+        // - Close: that side closed an already-open subexpression early while
+        //   the other side is still inside it (longer), so the other side wins.
+        // - Open: that side entered/matched the subexpression while the other
+        //   bypassed it, so matching beats bypassing.
+        const HNode &e = h1_in ? seq1[i1] : seq2[i2];
+        if (e.kind == HEventKind::Close)
+          return h1_in ? 1 : -1;
+        return h1_in ? -1 : 1;
+      }
+      // Tie-breaker when all subexpression spans are identical: prefer the left
+      // branch of the outermost differing Alt.
+      if (h1_in && h2_in) {
+        if (seq1[i1].kind == seq2[i2].kind) {
           ++i1;
           ++i2;
           continue;
         }
-        best_rank = r;
-        if (e1.kind == HEventKind::Close && e2.kind == HEventKind::Close) {
-          best_cmp = (e1.pos > e2.pos) ? -1 : 1;
-        } else if (e1.kind == HEventKind::Open && e2.kind == HEventKind::Open) {
-          best_cmp = (e1.pos < e2.pos) ? -1 : 1;
-        } else {
-          // One side closed an already-open subexpression while the other
-          // opened it: still-open wins over early close.
-          best_cmp = (e1.kind == HEventKind::Close) ? 1 : -1;
-        }
-        return;
+        return (seq1[i1].kind == HEventKind::AltLeft) ? -1 : 1;
       }
-      // Exactly one side has a remaining event at rank r:
-      // - Close: that side closed an already-open subexpression early while
-      //   the other side is still inside it (longer), so the other side wins.
-      // - Open: that side entered/matched the subexpression while the other
-      //   bypassed it, so matching beats bypassing.
-      const HNode &e = has1 ? seq1[i1] : seq2[i2];
-      best_rank = r;
-      if (e.kind == HEventKind::Close)
-        best_cmp = has1 ? 1 : -1;
-      else
-        best_cmp = has1 ? -1 : 1;
-      return;
+      return h1_in ? -1 : 1;
     }
-  };
-
-  for (size_t i = 0; i < seq1.len; ++i) {
-    if (seq1[i].kind == HEventKind::Open || seq1[i].kind == HEventKind::Close)
-      check_rank(seq1[i].rank);
   }
-  for (size_t i = 0; i < seq2.len; ++i) {
-    if (seq2[i].kind == HEventKind::Open || seq2[i].kind == HEventKind::Close)
-      check_rank(seq2[i].rank);
-  }
-  if (best_cmp != 0)
-    return best_cmp;
-
-  // Tie-breaker when all subexpression spans are identical: prefer the left
-  // branch of the outermost differing Alt.
-  uint16_t best_alt_rank = INVALID_RANK;
-  int best_alt_cmp = 0;
-  auto check_alt = [&](uint16_t r) {
-    if (r >= best_alt_rank)
-      return;
-    size_t i1 = 0;
-    size_t i2 = 0;
-    while (true) {
-      while (i1 < seq1.len &&
-             (seq1[i1].rank != r || (seq1[i1].kind != HEventKind::AltLeft &&
-                                     seq1[i1].kind != HEventKind::AltRight)))
-        ++i1;
-      while (i2 < seq2.len &&
-             (seq2[i2].rank != r || (seq2[i2].kind != HEventKind::AltLeft &&
-                                     seq2[i2].kind != HEventKind::AltRight)))
-        ++i2;
-      const bool has1 = i1 < seq1.len;
-      const bool has2 = i2 < seq2.len;
-      if (!has1 && !has2)
-        return;
-      if (has1 && has2 && seq1[i1].kind == seq2[i2].kind) {
-        ++i1;
-        ++i2;
-        continue;
-      }
-      best_alt_rank = r;
-      if (has1 && has2)
-        best_alt_cmp = (seq1[i1].kind == HEventKind::AltLeft) ? -1 : 1;
-      else
-        best_alt_cmp = has1 ? -1 : 1;
-      return;
-    }
-  };
-  for (size_t i = 0; i < seq1.len; ++i) {
-    if (seq1[i].kind == HEventKind::AltLeft ||
-        seq1[i].kind == HEventKind::AltRight)
-      check_alt(seq1[i].rank);
-  }
-  for (size_t i = 0; i < seq2.len; ++i) {
-    if (seq2[i].kind == HEventKind::AltLeft ||
-        seq2[i].kind == HEventKind::AltRight)
-      check_alt(seq2[i].rank);
-  }
-  return best_alt_cmp;
+  return 0;
 }
 
 // Checks whether the current iteration of Repeat(rank) began at byte offset
@@ -1012,6 +1076,8 @@ bool compact_history_arena(BoundedVec<HNode> &arena, ThreadList &active) {
 
   // Mark live nodes strictly above lca.
   const size_t n = arena.len;
+  if (n == 0)
+    return true;
   auto remap = make_unique_for_overwrite<int32_t[]>(n);
   if (!remap)
     return false;
@@ -1032,8 +1098,9 @@ bool compact_history_arena(BoundedVec<HNode> &arena, ThreadList &active) {
     if (remap[i] != 1)
       continue;
     HNode node = arena[i];
-    node.parent =
-        (node.parent > lca && node.parent != -1) ? remap[node.parent] : -1;
+    node.parent = (node.parent > lca && node.parent != -1)
+                      ? remap[static_cast<size_t>(node.parent)]
+                      : -1;
     remap[i] = static_cast<int32_t>(write_idx);
     arena[write_idx] = node;
     ++write_idx;
@@ -1041,7 +1108,8 @@ bool compact_history_arena(BoundedVec<HNode> &arena, ThreadList &active) {
   arena.len = write_idx;
   for (size_t i = 0; i < active.threads.len; ++i) {
     const int32_t h = active.threads[i].hist;
-    active.threads[i].hist = (h > lca && h != -1) ? remap[h] : -1;
+    active.threads[i].hist =
+        (h > lca && h != -1) ? remap[static_cast<size_t>(h)] : -1;
   }
   return true;
 }
@@ -1052,77 +1120,107 @@ struct EpsWorkItem {
   uint32_t tag_slot;
 };
 
-MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
-                             size_t num_groups, cpp::string_view input,
-                             MatchSpan span, regoff_t base_offset, int cflags,
-                             int eflags, cpp::span<regmatch_t> pmatch) {
-  const size_t span_len = span.end - span.start;
-  if (span_len >= static_cast<size_t>(cpp::numeric_limits<int32_t>::max()))
-    return MatchResult::OutOfMemory;
-
-  const size_t tracked_groups = cpp::min(pmatch.size() - 1, num_groups);
-  const size_t nstates = nfa.states.len;
-  // Budget working memory across curr, next, and epsilon scratch tag pools
-  // within MAX_SUBMATCH_BYTES (256 KiB).
-  const size_t per_list_budget = MAX_SUBMATCH_BYTES / 3;
+// Heap-allocated scratch state for run_submatch_nfa so its stack frame stays
+// well within 256 bytes even at -O2.
+struct SubmatchScratch {
   ThreadList curr;
   ThreadList next;
   ThreadList eps_pool;
-  if (!curr.init(tracked_groups, per_list_budget) ||
-      !next.init(tracked_groups, per_list_budget) ||
-      !eps_pool.init(tracked_groups, per_list_budget))
-    return MatchResult::OutOfMemory;
-
   BoundedVec<HNode> h_arena;
   BoundedVec<HNode> cmp_seq1;
   BoundedVec<HNode> cmp_seq2;
   BoundedVec<EpsWorkItem> eps_work;
+  cpp::unique_ptr<int32_t[]> state_slot;
+  cpp::unique_ptr<uint32_t[]> eps_seen_gen;
+  cpp::unique_ptr<int32_t[]> eps_best_hist;
+  cpp::unique_ptr<int32_t[]> best_match_tags;
+};
 
-  auto state_slot = make_unique_for_overwrite<int32_t[]>(nstates);
-  auto eps_seen_gen = make_unique_for_overwrite<uint32_t[]>(nstates);
-  auto eps_best_hist = make_unique_for_overwrite<int32_t[]>(nstates);
-  if (!state_slot || !eps_seen_gen || !eps_best_hist)
+MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
+                             cpp::string_view input, MatchSpan span,
+                             regoff_t base_offset, int cflags, int eflags,
+                             cpp::span<regmatch_t> pmatch) {
+  const size_t span_len = span.end - span.start;
+  if (span_len >= static_cast<size_t>(cpp::numeric_limits<int32_t>::max()))
     return MatchResult::OutOfMemory;
+
+  const size_t tracked_groups = cpp::min(pmatch.size() - 1, tree.num_groups());
+  const size_t nstates = nfa.states.len;
+  auto scratch_ptr = make_unique<SubmatchScratch>();
+  if (!scratch_ptr)
+    return MatchResult::OutOfMemory;
+  SubmatchScratch &sc = *scratch_ptr;
+
+  // Budget working memory across curr, next, and epsilon scratch tag pools
+  // within MAX_SUBMATCH_BYTES (256 KiB).
+  const size_t per_list_budget = MAX_SUBMATCH_BYTES / 3;
+  if (!sc.curr.init(tracked_groups, per_list_budget) ||
+      !sc.next.init(tracked_groups, per_list_budget) ||
+      !sc.eps_pool.init(tracked_groups, per_list_budget))
+    return MatchResult::OutOfMemory;
+
+  {
+    auto p = make_unique_for_overwrite<int32_t[]>(nstates);
+    if (!p)
+      return MatchResult::OutOfMemory;
+    sc.state_slot = p.take_unique();
+  }
+  {
+    auto p = make_unique_for_overwrite<uint32_t[]>(nstates);
+    if (!p)
+      return MatchResult::OutOfMemory;
+    sc.eps_seen_gen = p.take_unique();
+  }
+  {
+    auto p = make_unique_for_overwrite<int32_t[]>(nstates);
+    if (!p)
+      return MatchResult::OutOfMemory;
+    sc.eps_best_hist = p.take_unique();
+  }
+  {
+    auto p = make_unique_for_overwrite<int32_t[]>(sc.curr.tag_stride);
+    if (!p)
+      return MatchResult::OutOfMemory;
+    sc.best_match_tags = p.take_unique();
+  }
+
   for (size_t i = 0; i < nstates; ++i) {
-    state_slot[i] = -1;
-    eps_seen_gen[i] = 0;
-    eps_best_hist[i] = -1;
+    sc.state_slot[i] = -1;
+    sc.eps_seen_gen[i] = 0;
+    sc.eps_best_hist[i] = -1;
   }
 
   auto push_hnode = [&](int32_t parent, uint32_t pos, uint16_t rank,
                         HEventKind kind, int32_t &out_h) -> bool {
-    if (h_arena.len >= MAX_HNODES)
+    if (sc.h_arena.len >= MAX_HNODES)
       return false;
-    out_h = static_cast<int32_t>(h_arena.len);
-    return h_arena.push({parent, pos, rank, kind, 0}, MAX_HNODES);
+    out_h = static_cast<int32_t>(sc.h_arena.len);
+    return sc.h_arena.push({parent, pos, rank, kind, 0}, MAX_HNODES);
   };
 
   auto copy_tags = [&](int32_t *dst, const int32_t *src) {
-    for (size_t i = 0; i < curr.tag_stride; ++i)
+    for (size_t i = 0; i < sc.curr.tag_stride; ++i)
       dst[i] = src[i];
   };
 
   // Seed initial thread at nfa.start with all group tags unset (-1).
   uint32_t init_slot = 0;
-  if (!eps_pool.alloc_slot(init_slot))
+  if (!sc.eps_pool.alloc_slot(init_slot))
     return MatchResult::OutOfMemory;
-  int32_t *init_tags = eps_pool.slot_ptr(init_slot);
-  for (size_t i = 0; i < eps_pool.tag_stride; ++i)
+  int32_t *init_tags = sc.eps_pool.slot_ptr(init_slot);
+  for (size_t i = 0; i < sc.eps_pool.tag_stride; ++i)
     init_tags[i] = UNSET_TAG;
 
   uint32_t eps_gen = 0;
   int32_t best_match_hist = -1;
   bool found_match = false;
-  auto best_match_tags = make_unique_for_overwrite<int32_t[]>(curr.tag_stride);
-  if (!best_match_tags)
-    return MatchResult::OutOfMemory;
 
-  // Expands epsilon transitions from eps_work at byte offset pos into dst.
+  // Expands epsilon transitions from sc.eps_work at byte offset pos into dst.
   auto expand_epsilon = [&](uint32_t pos, ThreadList &dst) -> MatchResult {
     ++eps_gen;
     if (eps_gen == 0) {
       for (size_t i = 0; i < nstates; ++i)
-        eps_seen_gen[i] = 0;
+        sc.eps_seen_gen[i] = 0;
       eps_gen = 1;
     }
     const uint8_t ctx = anchor_ctx_at(input, span.start + pos, cflags, eflags);
@@ -1135,31 +1233,41 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
       // start_pos == pos checks depend on the thread's IterEnter history).
       if (op != NfaOp::Literal && op != NfaOp::ByteSet && op != NfaOp::Match &&
           op != NfaOp::IterExit) {
-        if (eps_seen_gen[st] == eps_gen) {
-          if (compare_histories(hist, eps_best_hist[st], h_arena, cmp_seq1,
-                                cmp_seq2) >= 0)
+        if (sc.eps_seen_gen[st] == eps_gen) {
+          auto cmp = compare_histories(hist, sc.eps_best_hist[st], sc.h_arena,
+                                       sc.cmp_seq1, sc.cmp_seq2);
+          if (!cmp.has_value())
+            return false;
+          if (cmp.value() >= 0)
             return true;
         }
-        eps_seen_gen[st] = eps_gen;
-        eps_best_hist[st] = hist;
+        sc.eps_seen_gen[st] = eps_gen;
+        sc.eps_best_hist[st] = hist;
       }
-      return eps_work.push({st, hist, slot}, MAX_NFA_STATES * 4);
+      return sc.eps_work.push({st, hist, slot}, MAX_NFA_STATES * 4);
     };
 
-    while (!eps_work.empty()) {
-      EpsWorkItem item = eps_work.pop();
+    while (!sc.eps_work.empty()) {
+      EpsWorkItem item = sc.eps_work.pop();
       const NfaState &st = nfa.states[item.state];
       switch (st.op) {
       case NfaOp::Dead:
         break;
       case NfaOp::Match:
         if (pos == span_len) {
-          if (!found_match || compare_histories(item.hist, best_match_hist,
-                                                h_arena, cmp_seq1,
-                                                cmp_seq2) < 0) {
+          bool take = !found_match;
+          if (!take) {
+            auto cmp = compare_histories(item.hist, best_match_hist, sc.h_arena,
+                                         sc.cmp_seq1, sc.cmp_seq2);
+            if (!cmp.has_value())
+              return MatchResult::OutOfMemory;
+            take = cmp.value() < 0;
+          }
+          if (take) {
             found_match = true;
             best_match_hist = item.hist;
-            copy_tags(best_match_tags.get(), eps_pool.slot_ptr(item.tag_slot));
+            copy_tags(sc.best_match_tags.get(),
+                      sc.eps_pool.slot_ptr(item.tag_slot));
           }
         }
         break;
@@ -1167,23 +1275,27 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
       case NfaOp::ByteSet: {
         if (pos == span_len)
           break;
-        const int32_t existing = state_slot[item.state];
+        const int32_t existing = sc.state_slot[item.state];
         if (existing < 0) {
           uint32_t dst_slot = 0;
           if (!dst.alloc_slot(dst_slot))
             return MatchResult::OutOfMemory;
-          copy_tags(dst.slot_ptr(dst_slot), eps_pool.slot_ptr(item.tag_slot));
+          copy_tags(dst.slot_ptr(dst_slot),
+                    sc.eps_pool.slot_ptr(item.tag_slot));
           const int32_t tidx = static_cast<int32_t>(dst.threads.len);
           if (!dst.threads.push({item.state, item.hist, dst_slot}, nstates))
             return MatchResult::OutOfMemory;
-          state_slot[item.state] = tidx;
+          sc.state_slot[item.state] = tidx;
         } else {
           Thread &cur_t = dst.threads[static_cast<size_t>(existing)];
-          if (compare_histories(item.hist, cur_t.hist, h_arena, cmp_seq1,
-                                cmp_seq2) < 0) {
+          auto cmp = compare_histories(item.hist, cur_t.hist, sc.h_arena,
+                                       sc.cmp_seq1, sc.cmp_seq2);
+          if (!cmp.has_value())
+            return MatchResult::OutOfMemory;
+          if (cmp.value() < 0) {
             cur_t.hist = item.hist;
             copy_tags(dst.slot_ptr(cur_t.tag_slot),
-                      eps_pool.slot_ptr(item.tag_slot));
+                      sc.eps_pool.slot_ptr(item.tag_slot));
           }
         }
         break;
@@ -1220,10 +1332,10 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
         const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
         uint32_t new_slot = item.tag_slot;
         if (gid > 0 && gid <= tracked_groups) {
-          if (!eps_pool.alloc_slot(new_slot))
+          if (!sc.eps_pool.alloc_slot(new_slot))
             return MatchResult::OutOfMemory;
-          int32_t *t = eps_pool.slot_ptr(new_slot);
-          copy_tags(t, eps_pool.slot_ptr(item.tag_slot));
+          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
+          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
           t[(gid - 1) * 2] = static_cast<int32_t>(pos);
           t[(gid - 1) * 2 + 1] = UNSET_TAG;
           // Reset all strictly enclosed inner groups on outer group entry.
@@ -1246,10 +1358,10 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
         const uint16_t gid = static_cast<uint16_t>(st.val & 0xFFFFu);
         uint32_t new_slot = item.tag_slot;
         if (gid > 0 && gid <= tracked_groups) {
-          if (!eps_pool.alloc_slot(new_slot))
+          if (!sc.eps_pool.alloc_slot(new_slot))
             return MatchResult::OutOfMemory;
-          int32_t *t = eps_pool.slot_ptr(new_slot);
-          copy_tags(t, eps_pool.slot_ptr(item.tag_slot));
+          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
+          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
           t[(gid - 1) * 2 + 1] = static_cast<int32_t>(pos);
         }
         if (!enqueue_eps(st.out1, nh, new_slot))
@@ -1261,10 +1373,10 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
         const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
         uint32_t new_slot = item.tag_slot;
         if (g_first > 0 && g_first <= tracked_groups) {
-          if (!eps_pool.alloc_slot(new_slot))
+          if (!sc.eps_pool.alloc_slot(new_slot))
             return MatchResult::OutOfMemory;
-          int32_t *t = eps_pool.slot_ptr(new_slot);
-          copy_tags(t, eps_pool.slot_ptr(item.tag_slot));
+          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
+          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
           const uint16_t reset_end =
               cpp::min(g_last, static_cast<uint16_t>(tracked_groups));
           for (uint16_t g = g_first; g <= reset_end; ++g) {
@@ -1287,7 +1399,8 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
         break;
       }
       case NfaOp::IterExit: {
-        const int empty_kind = check_empty_iter(item.hist, st.rank, pos, h_arena);
+        const int empty_kind =
+            check_empty_iter(item.hist, st.rank, pos, sc.h_arena);
         if (empty_kind == 2)
           break; // Forbidden empty subsequent iteration.
         if (empty_kind == 1) {
@@ -1307,13 +1420,13 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
 
     // Clear touched state_slot entries for the next byte step.
     for (size_t i = 0; i < dst.threads.len; ++i)
-      state_slot[dst.threads[i].state] = -1;
+      sc.state_slot[dst.threads[i].state] = -1;
     return MatchResult::Match;
   };
 
-  if (!eps_work.push({nfa.start, -1, init_slot}, MAX_NFA_STATES * 4))
+  if (!sc.eps_work.push({nfa.start, -1, init_slot}, MAX_NFA_STATES * 4))
     return MatchResult::OutOfMemory;
-  MatchResult r = expand_epsilon(0, curr);
+  MatchResult r = expand_epsilon(0, sc.curr);
   if (r != MatchResult::Match)
     return r;
 
@@ -1322,43 +1435,43 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
   for (size_t i = 0; i < span_len; ++i) {
     const uint8_t c = static_cast<uint8_t>(input[span.start + i]);
     const uint32_t next_pos = static_cast<uint32_t>(i + 1);
-    next.clear();
-    eps_pool.clear();
-    eps_work.clear();
+    sc.next.clear();
+    sc.eps_pool.clear();
+    sc.eps_work.clear();
 
-    for (size_t t = 0; t < curr.threads.len; ++t) {
-      const Thread &th = curr.threads[t];
+    for (size_t t = 0; t < sc.curr.threads.len; ++t) {
+      const Thread &th = sc.curr.threads[t];
       const NfaState &st = nfa.states[th.state];
       bool matched = false;
       if (st.op == NfaOp::Literal)
         matched = (c == static_cast<uint8_t>(st.val) || c == st.aux);
       else if (st.op == NfaOp::ByteSet)
-        matched = pool.get_byte_set(st.val).test(c);
+        matched = tree.get_byte_set(st.val).test(c);
       if (!matched)
         continue;
       uint32_t eslot = 0;
-      if (!eps_pool.alloc_slot(eslot))
+      if (!sc.eps_pool.alloc_slot(eslot))
         return MatchResult::OutOfMemory;
-      copy_tags(eps_pool.slot_ptr(eslot), curr.slot_ptr(th.tag_slot));
-      if (!eps_work.push({st.out1, th.hist, eslot}, MAX_NFA_STATES * 4))
+      copy_tags(sc.eps_pool.slot_ptr(eslot), sc.curr.slot_ptr(th.tag_slot));
+      if (!sc.eps_work.push({st.out1, th.hist, eslot}, MAX_NFA_STATES * 4))
         return MatchResult::OutOfMemory;
     }
 
-    r = expand_epsilon(next_pos, next);
+    r = expand_epsilon(next_pos, sc.next);
     if (r != MatchResult::Match)
       return r;
 
-    cpp::swap(curr.threads.data, next.threads.data);
-    cpp::swap(curr.threads.len, next.threads.len);
-    cpp::swap(curr.threads.cap, next.threads.cap);
-    cpp::swap(curr.tags, next.tags);
-    cpp::swap(curr.tag_slot_cap, next.tag_slot_cap);
-    cpp::swap(curr.tag_slot_used, next.tag_slot_used);
+    cpp::swap(sc.curr.threads.data, sc.next.threads.data);
+    cpp::swap(sc.curr.threads.len, sc.next.threads.len);
+    cpp::swap(sc.curr.threads.cap, sc.next.threads.cap);
+    cpp::swap(sc.curr.tags, sc.next.tags);
+    cpp::swap(sc.curr.tag_slot_cap, sc.next.tag_slot_cap);
+    cpp::swap(sc.curr.tag_slot_used, sc.next.tag_slot_used);
 
     // Compact or reset history arena between bytes so long deterministic
     // matches use O(1) history memory.
-    if (curr.threads.len <= 1 || h_arena.len > MAX_HNODES / 2) {
-      if (!compact_history_arena(h_arena, curr))
+    if (sc.curr.threads.len <= 1 || sc.h_arena.len > MAX_HNODES / 2) {
+      if (!compact_history_arena(sc.h_arena, sc.curr))
         return MatchResult::OutOfMemory;
     }
   }
@@ -1367,8 +1480,8 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const ExprPool &pool,
     return MatchResult::NoMatch;
 
   for (size_t g = 1; g <= tracked_groups; ++g) {
-    const int32_t so = best_match_tags[(g - 1) * 2];
-    const int32_t eo = best_match_tags[(g - 1) * 2 + 1];
+    const int32_t so = sc.best_match_tags[(g - 1) * 2];
+    const int32_t eo = sc.best_match_tags[(g - 1) * 2 + 1];
     if (so >= 0 && eo >= so) {
       pmatch[g].rm_so = base_offset + static_cast<regoff_t>(span.start) + so;
       pmatch[g].rm_eo = base_offset + static_cast<regoff_t>(span.start) + eo;
@@ -1405,6 +1518,33 @@ ErrorOr<SubmatchId> SubmatchTree::add_node(SubmatchNode node) {
   return id;
 }
 
+ErrorOr<uint32_t> SubmatchTree::intern_byte_set(const ByteSet &bs) {
+  for (size_t i = 0; i < byte_set_count; ++i) {
+    if (byte_sets[i] == bs)
+      return static_cast<uint32_t>(i);
+  }
+  if (byte_set_count >= MAX_NODES)
+    return Error(REG_ESPACE);
+  if (byte_set_count == byte_set_capacity) {
+    size_t new_cap = byte_set_capacity == 0 ? 8 : byte_set_capacity;
+    if (byte_set_capacity > 0) {
+      if (mul_overflow(new_cap, size_t(2), new_cap) || new_cap > MAX_NODES)
+        new_cap = MAX_NODES;
+    }
+    auto new_sets = make_unique_for_overwrite<ByteSet[]>(new_cap);
+    if (!new_sets)
+      return Error(REG_ESPACE);
+    for (size_t i = 0; i < byte_set_count; ++i)
+      new_sets[i] = byte_sets[i];
+    byte_sets = new_sets.take_unique();
+    byte_set_capacity = new_cap;
+  }
+  const uint32_t id = static_cast<uint32_t>(byte_set_count);
+  byte_sets[id] = bs;
+  ++byte_set_count;
+  return id;
+}
+
 ErrorOr<SubmatchId> SubmatchTree::make_empty_str() {
   SubmatchNode n{};
   n.kind = SubmatchKind::EmptyStr;
@@ -1433,11 +1573,15 @@ ErrorOr<SubmatchId> SubmatchTree::make_leaf_from_expr(ExprId id,
     n.a = static_cast<uint32_t>(e.lit.lo) |
           (static_cast<uint32_t>(e.lit.hi) << 8);
     break;
-  case ExprKind::ByteSet:
+  case ExprKind::ByteSet: {
     n.kind = SubmatchKind::ByteSet;
     n.fixed_len = 1;
-    n.a = e.byte_set_id;
+    auto bs_id = intern_byte_set(pool.get_byte_set(e.byte_set_id));
+    if (!bs_id.has_value())
+      return Error(bs_id.error());
+    n.a = bs_id.value();
     break;
+  }
   case ExprKind::Anchor:
     n.kind = SubmatchKind::Anchor;
     n.flags = SubmatchNode::FLAG_CAN_MATCH_EMPTY;
@@ -1498,8 +1642,6 @@ ErrorOr<SubmatchId> SubmatchTree::make_repeat(SubmatchId body, uint16_t min,
   const SubmatchNode b = get(body);
   if (min == 1 && max == 1)
     return body;
-  if (max > 1 && b.has_groups())
-    repeated_groups.set_range(b.group_first, b.group_last);
   SubmatchNode n{};
   n.kind = SubmatchKind::Repeat;
   n.flags = (min == 0 || b.can_match_empty())
@@ -1529,10 +1671,9 @@ ErrorOr<SubmatchId> SubmatchTree::make_group(uint16_t group_id,
   return add_node(n);
 }
 
-MatchResult extract_submatches(const SubmatchTree &tree, const ExprPool &pool,
-                               cpp::string_view input, MatchSpan span,
-                               regoff_t base_offset, int cflags, int eflags,
-                               cpp::span<regmatch_t> pmatch) {
+MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
+                               MatchSpan span, regoff_t base_offset, int cflags,
+                               int eflags, cpp::span<regmatch_t> pmatch) {
   if (pmatch.size() <= 1 || tree.num_groups() == 0 ||
       tree.root() == INVALID_SUBMATCH_ID)
     return MatchResult::Match;
@@ -1545,12 +1686,15 @@ MatchResult extract_submatches(const SubmatchTree &tree, const ExprPool &pool,
   if (!assign_preorder_ranks(tree, ranks))
     return MatchResult::OutOfMemory;
 
-  SubmatchNFA nfa;
-  if (!compile_submatch_nfa(tree, ranks.get(), nfa))
+  auto nfa = make_unique<SubmatchNFA>();
+  if (!nfa)
     return MatchResult::OutOfMemory;
+  if (!compile_submatch_nfa(tree, ranks.get(), span.end - span.start, *nfa))
+    return MatchResult::OutOfMemory;
+  ranks.reset();
 
-  return run_submatch_nfa(nfa, pool, tree.num_groups(), input, span,
-                          base_offset, cflags, eflags, pmatch);
+  return run_submatch_nfa(*nfa, tree, input, span, base_offset, cflags, eflags,
+                          pmatch);
 }
 
 } // namespace regex

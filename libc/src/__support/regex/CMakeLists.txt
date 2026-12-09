@@ -46,8 +46,8 @@ add_object_library(
     libc.hdr.types.size_t
     libc.src.__support.checked_ptr
     libc.src.__support.CPP.algorithm
-    libc.src.__support.CPP.bitset
     libc.src.__support.CPP.limits
+    libc.src.__support.CPP.new
     libc.src.__support.CPP.span
     libc.src.__support.CPP.string_view
     libc.src.__support.CPP.unique_ptr

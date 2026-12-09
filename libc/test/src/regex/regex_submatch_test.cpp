@@ -245,30 +245,29 @@ TEST(LlvmLibcRegexSubmatchTest, SubgroupCaptureAndRepeatedGuard) {
     EXPECT_EQ(alt_pm[2].rm_eo, regoff_t(2));
   }
 
-  // Repeated groups fail closed with REG_BADPAT when requested (CL 17 guard),
-  // while nmatch == 1 or requesting only an earlier non-repeating group
-  // succeeds.
+  // Repeated groups now capture the final POSIX iteration without failing
+  // closed (CWE-125 closure).
   {
     regex_t rep{};
     ASSERT_EQ(LIBC_NAMESPACE::regcomp(&rep, "key=([a-z]+)+", REG_EXTENDED), 0);
     scope_exit free_rep([&rep] { LIBC_NAMESPACE::regfree(&rep); });
-    regmatch_t pm1[1] = {{-9, -9}};
-    EXPECT_EQ(LIBC_NAMESPACE::regexec(&rep, "key=abc", 1, pm1, 0), 0);
-    EXPECT_EQ(pm1[0].rm_so, regoff_t(0));
-    EXPECT_EQ(pm1[0].rm_eo, regoff_t(7));
-
-    regmatch_t pm2[2] = {{1, 2}, {3, 4}};
-    EXPECT_EQ(LIBC_NAMESPACE::regexec(&rep, "key=abc", 2, pm2, 0), REG_BADPAT);
-    EXPECT_EQ(pm2[0].rm_so, regoff_t(-1));
-    EXPECT_EQ(pm2[1].rm_so, regoff_t(-1));
+    regmatch_t pm2[2] = {{-9, -9}, {-9, -9}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&rep, "key=abc", 2, pm2, 0), 0);
+    EXPECT_EQ(pm2[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm2[0].rm_eo, regoff_t(7));
+    EXPECT_EQ(pm2[1].rm_so, regoff_t(4));
+    EXPECT_EQ(pm2[1].rm_eo, regoff_t(7));
 
     regex_t mixed{};
     ASSERT_EQ(LIBC_NAMESPACE::regcomp(&mixed, "([a-z]+):(b)+", REG_EXTENDED),
               0);
     scope_exit free_mixed([&mixed] { LIBC_NAMESPACE::regfree(&mixed); });
-    ASSERT_EQ(LIBC_NAMESPACE::regexec(&mixed, "foo:bb", 2, pm2, 0), 0);
-    EXPECT_EQ(pm2[1].rm_so, regoff_t(0));
-    EXPECT_EQ(pm2[1].rm_eo, regoff_t(3));
+    regmatch_t pm3[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&mixed, "foo:bb", 3, pm3, 0), 0);
+    EXPECT_EQ(pm3[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm3[1].rm_eo, regoff_t(3));
+    EXPECT_EQ(pm3[2].rm_so, regoff_t(5));
+    EXPECT_EQ(pm3[2].rm_eo, regoff_t(6));
   }
 
   // Groupless pattern with nmatch > 1 fills pmatch[0] and sets trailing slots
@@ -285,6 +284,104 @@ TEST(LlvmLibcRegexSubmatchTest, SubgroupCaptureAndRepeatedGuard) {
   EXPECT_EQ(pm3[1].rm_eo, regoff_t(-1));
   EXPECT_EQ(pm3[2].rm_so, regoff_t(-1));
   EXPECT_EQ(pm3[2].rm_eo, regoff_t(-1));
+}
+
+TEST(LlvmLibcRegexSubmatchTest, RepeatedGroupsAndPosixDisambiguation) {
+  auto check = [](const char *pat, const char *input, size_t nmatch,
+                  const regmatch_t *expected) {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), 0)
+        << "pattern " << pat << "\n";
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[8];
+    for (size_t i = 0; i < 8; ++i)
+      pm[i] = {-99, -99};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, input, nmatch, pm, 0), 0)
+        << "pattern " << pat << ", input " << input << "\n";
+    for (size_t i = 0; i < nmatch; ++i) {
+      EXPECT_EQ(pm[i].rm_so, expected[i].rm_so)
+          << "pattern " << pat << ", input " << input << ", slot " << i << "\n";
+      EXPECT_EQ(pm[i].rm_eo, expected[i].rm_eo)
+          << "pattern " << pat << ", input " << input << ", slot " << i << "\n";
+    }
+  };
+
+  // Final iteration capture, nested repetitions, and nullsubexpr rules.
+  const regmatch_t exp_a_star[2] = {{0, 3}, {2, 3}};
+  check("(a)*", "aaa", 2, exp_a_star);
+
+  const regmatch_t exp_nested_a[3] = {{0, 3}, {0, 3}, {2, 3}};
+  check("((a)*)*", "aaa", 3, exp_nested_a);
+
+  const regmatch_t exp_null_nonempty[2] = {{0, 1}, {0, 1}};
+  check("(a*)*", "a", 2, exp_null_nonempty);
+
+  const regmatch_t exp_null_empty[2] = {{0, 0}, {0, 0}};
+  check("(a*)*", "x", 2, exp_null_empty);
+
+  const regmatch_t exp_plus_empty[2] = {{0, 0}, {-1, -1}};
+  check("(a+)*", "x", 2, exp_plus_empty);
+
+  const regmatch_t exp_rep2_null[3] = {{0, 2}, {1, 1}, {1, 2}};
+  check("(a*){2}(x)", "ax", 3, exp_rep2_null);
+
+  // Inner-group reset across outer loop iterations.
+  const regmatch_t exp_reset_1[4] = {{0, 3}, {1, 2}, {-1, -1}, {-1, -1}};
+  check("a(b+|((c)*))+d", "abd", 4, exp_reset_1);
+
+  const regmatch_t exp_reset_2[4] = {{0, 4}, {2, 3}, {2, 3}, {2, 3}};
+  check("a(b+|((c)*))+d", "abcd", 4, exp_reset_2);
+
+  const regmatch_t exp_reset_3[3] = {{0, 2}, {1, 2}, {-1, -1}};
+  check("((z)+|a)*", "zabcde", 3, exp_reset_3);
+
+  // Okui-Suzuki whole-repetition and forced-associativity disambiguation.
+  const regmatch_t exp_ha260[3] = {{0, 6}, {3, 6}, {6, 6}};
+  check("(a|ab|c|bcd){0,}(d*)", "ababcd", 3, exp_ha260);
+
+  const regmatch_t exp_ha107[2] = {{0, 9}, {7, 8}};
+  check("X(.?){7,}Y", "X1234567Y", 2, exp_ha107);
+
+  const regmatch_t exp_ha108[2] = {{0, 9}, {8, 8}};
+  check("X(.?){8,}Y", "X1234567Y", 2, exp_ha108);
+
+  const regmatch_t exp_rep3[4] = {{0, 4}, {3, 4}, {-1, -1}, {3, 4}};
+  check("((..)|(.)){3}", "aaaa", 4, exp_rep3);
+
+  const regmatch_t exp_forced_l[5] = {{0, 4}, {0, 4}, {0, 1}, {1, 4}, {4, 4}};
+  check("((a|ab)(c|bcd))(d*)", "abcd", 5, exp_forced_l);
+
+  const regmatch_t exp_forced_r[5] = {{0, 4}, {0, 2}, {2, 4}, {2, 3}, {3, 4}};
+  check("(a|ab)((c|bcd)(d*))", "abcd", 5, exp_forced_r);
+
+  const regmatch_t exp_leftassoc[4] = {{0, 4}, {0, 1}, {1, 4}, {4, 4}};
+  check("(a|ab)(c|bcd)(d*)", "abcd", 4, exp_leftassoc);
+
+  // CWE-125 invariant: mandatory participating repeated groups never report -1.
+  const regmatch_t exp_cwe125[3] = {{0, 7}, {0, 3}, {4, 7}};
+  check("^([0-9]+)-([a-z]+)+$", "123-abc", 3, exp_cwe125);
+
+  // Paired Open/Close history events across Alt branches with Repeat/Concat
+  // subexpressions: left alternative must not lose to right alternative.
+  const regmatch_t exp_alt_star[3] = {{0, 2}, {1, 2}, {-1, -1}};
+  check("a*(b)|a(b)", "ab", 3, exp_alt_star);
+
+  const regmatch_t exp_alt_plus[3] = {{0, 2}, {1, 2}, {-1, -1}};
+  check("a+(b)|a(b)", "ab", 3, exp_alt_plus);
+
+  const regmatch_t exp_alt_opt[3] = {{0, 1}, {0, 1}, {-1, -1}};
+  check("a?(b)|(b)", "b", 3, exp_alt_opt);
+
+  const regmatch_t exp_alt_concat[6] = {{0, 3}, {0, 1},   {1, 2},
+                                        {2, 3}, {-1, -1}, {-1, -1}};
+  check("(a|aa)(b)(c)|a(b)(c)", "abc", 6, exp_alt_concat);
+
+  const regmatch_t exp_alt_mid_opt[5] = {
+      {0, 3}, {0, 1}, {2, 3}, {-1, -1}, {-1, -1}};
+  check("(a)b?(c)|(a)b(c)", "abc", 5, exp_alt_mid_opt);
+
+  const regmatch_t exp_alt_unnamed[2] = {{0, 2}, {-1, -1}};
+  check("a*b|(a)b", "ab", 2, exp_alt_unnamed);
 }
 
 TEST(LlvmLibcRegexSubmatchTest, LongInputSpans) {
