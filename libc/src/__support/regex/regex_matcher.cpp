@@ -18,12 +18,16 @@
 #include "hdr/stdint_proxy.h"
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/algorithm.h"
+#include "src/__support/CPP/array.h"
+#include "src/__support/CPP/span.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/CPP/type_traits.h"
 #include "src/__support/CPP/unique_ptr.h"
+#include "src/__support/CPP/utility.h"
 #include "src/__support/checked_ptr.h"
 #include "src/__support/error_or.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/optimization.h"
 #include "src/__support/regex/regex_ast.h"
@@ -128,11 +132,14 @@ static_assert(cpp::is_trivially_constructible<RevFrame>::value);
 // input byte, so a heap array allocated for one byte is reused for the rest.
 // TODO: Replace FrameStack with a fallible SmallVector once available in
 // src/__support/CPP/.
-template <typename Frame, size_t InlineCap> class FrameStack {
+template <typename Frame, size_t InlineCap,
+          size_t MaxCap =
+              ExprPool::MAX_NODE_LIMIT * 2 + ExprPool::RUNTIME_FLUSH_THRESHOLD>
+class FrameStack {
   static_assert(cpp::is_trivially_constructible<Frame>::value);
-  static_assert(InlineCap > 0 && InlineCap < ExprPool::MAX_NODE_LIMIT);
+  static_assert(InlineCap > 0 && InlineCap < MaxCap);
   static constexpr size_t GROWTH_FACTOR = 2;
-  static_assert(ExprPool::MAX_NODE_LIMIT <= (~size_t(0)) / GROWTH_FACTOR);
+  static_assert(MaxCap <= (~size_t(0)) / GROWTH_FACTOR);
 
   Frame inline_buf[InlineCap];
   cpp::unique_ptr<Frame[]> heap;
@@ -141,13 +148,12 @@ template <typename Frame, size_t InlineCap> class FrameStack {
 
   Frame *data() { return heap ? heap.get() : inline_buf; }
 
-  // Moves the frames to a heap array twice the size.  Because every pushed
-  // frame has a smaller ExprId than its parent, the stack never needs more than
-  // ExprPool::MAX_NODE_LIMIT frames.
+  // Moves the frames to a heap array twice the size, capped at MaxCap.
   [[nodiscard]] bool grow() {
-    LIBC_ASSERT(len == cap && cap < ExprPool::MAX_NODE_LIMIT);
-    const size_t new_cap =
-        cpp::min(cap * GROWTH_FACTOR, ExprPool::MAX_NODE_LIMIT);
+    if (cap >= MaxCap)
+      return false;
+    LIBC_ASSERT(len == cap && cap < MaxCap);
+    const size_t new_cap = cpp::min(cap * GROWTH_FACTOR, MaxCap);
     auto next = make_unique_for_overwrite<Frame[]>(new_cap);
     if (!next)
       return false;
@@ -366,19 +372,111 @@ ErrorOr<ExprId> try_reverse_leaf(ExprId cur, ExprPool &pool) {
   __builtin_unreachable();
 }
 
-// Arguments shared by the scan helpers below.  The helpers intern nodes in pool
-// and push frames on stack through these references.
+// Maximum in-place Gen-1 compactions allowed during a single regexec() before
+// resetting Gen-1 and switching to the lock-free Antimirov NFA fallback.
+constexpr size_t MAX_GENERATION_FLUSHES = 2;
+
+// Arguments shared by the scan helpers below.  The helpers intern nodes in
+// pool, track generational flushes, and push frames on stack through these
+// references.
 struct MatchCtx {
   ExprPool &pool;
   cpp::string_view input;
   int cflags;
   int eflags;
   DerivStack &stack;
+  size_t flushes = 0;
 };
+
+// Handles a REG_ESPACE error from derivative_impl() or make_alt().  On an
+// unfrozen pool (or a pool whose Gen-0 alone already reached node_limit, or a
+// true heap allocation failure), resets Gen-1 if frozen and reports
+// OutOfMemory.  On a Gen-1 node-limit hit, compacts live_root in place up to
+// MAX_GENERATION_FLUSHES times and otherwise resets Gen-1 and returns
+// FallbackNFA.
+LIBC_NOINLINE FastMatchStatus handle_pool_error(MatchCtx &mc,
+                                                ExprId &live_root) {
+  if (!mc.pool.is_frozen())
+    return FastMatchStatus::OutOfMemory;
+  const bool hit_node_limit = mc.pool.size() >= mc.pool.max_nodes();
+  if (!hit_node_limit || mc.pool.base_size() >= mc.pool.max_nodes()) {
+    mc.pool.reset_to_base_generation();
+    return FastMatchStatus::OutOfMemory;
+  }
+  if (mc.flushes >= MAX_GENERATION_FLUSHES) {
+    mc.pool.reset_to_base_generation();
+    return FastMatchStatus::FallbackNFA;
+  }
+  const size_t before = mc.pool.size();
+  ExprId roots[1] = {live_root};
+  mc.pool.flush_runtime_generation(roots);
+  live_root = roots[0];
+  ++mc.flushes;
+  if (mc.pool.size() >= before) {
+    mc.pool.reset_to_base_generation();
+    return FastMatchStatus::FallbackNFA;
+  }
+  return FastMatchStatus::Match;
+}
+
+// Proactively compacts Gen-1 when runtime nodes reach RUNTIME_FLUSH_THRESHOLD.
+// Returns FallbackNFA (after resetting Gen-1) once MAX_GENERATION_FLUSHES is
+// exceeded or compaction cannot keep the pool below max_nodes().
+FastMatchStatus maybe_flush_after_step(MatchCtx &mc, ExprId &live_root) {
+  if (!mc.pool.should_flush())
+    return FastMatchStatus::Match;
+  if (mc.flushes >= MAX_GENERATION_FLUSHES) {
+    mc.pool.reset_to_base_generation();
+    return FastMatchStatus::FallbackNFA;
+  }
+  ExprId roots[1] = {live_root};
+  mc.pool.flush_runtime_generation(roots);
+  live_root = roots[0];
+  ++mc.flushes;
+  if (mc.pool.size() >= mc.pool.max_nodes()) {
+    mc.pool.reset_to_base_generation();
+    return FastMatchStatus::FallbackNFA;
+  }
+  return FastMatchStatus::Match;
+}
+
+// Evaluates derivative_impl(state, c, ...) with bounded generational flush and
+// retry on node-limit hits.
+FastMatchStatus derivative_with_flush(MatchCtx &mc, ExprId &state, uint8_t c,
+                                      uint8_t ctx, ExprId &out) {
+  while (true) {
+    ErrorOr<ExprId> d = derivative_impl(state, c, mc.pool, ctx, mc.stack);
+    if (d.has_value()) {
+      out = *d;
+      return FastMatchStatus::Match;
+    }
+    LIBC_ASSERT(d.error() == REG_ESPACE);
+    FastMatchStatus st = handle_pool_error(mc, state);
+    if (st != FastMatchStatus::Match)
+      return st;
+  }
+}
+
+// Evaluates pool.make_alt(gen0_base, rhs) with bounded generational flush and
+// retry on node-limit hits.  gen0_base must remain valid across flushes.
+FastMatchStatus make_alt_with_flush(MatchCtx &mc, ExprId gen0_base, ExprId &rhs,
+                                    ExprId &out) {
+  while (true) {
+    ErrorOr<ExprId> next = mc.pool.make_alt(gen0_base, rhs);
+    if (next.has_value()) {
+      out = *next;
+      return FastMatchStatus::Match;
+    }
+    LIBC_ASSERT(next.error() == REG_ESPACE);
+    FastMatchStatus st = handle_pool_error(mc, rhs);
+    if (st != FastMatchStatus::Match)
+      return st;
+  }
+}
 
 // Result of find_first_match_end().
 struct FirstMatchEnd {
-  MatchResult status = MatchResult::NoMatch;
+  FastMatchStatus status = FastMatchStatus::NoMatch;
   size_t end_pos = 0;
   ExprId active_state = EMPTY_SET_ID;
   uint8_t end_ctx = 0;
@@ -388,84 +486,90 @@ struct FirstMatchEnd {
 // On Match, end_pos is that offset, end_ctx is the anchor context there, and
 // active_state holds the partial matches that started before end_pos (a match
 // starting at end_pos itself is not included).
-FirstMatchEnd find_first_match_end(const MatchCtx &mc, ExprId pattern) {
+FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern) {
   FirstMatchEnd out;
   if (!mc.pool.is_valid_input(pattern) || pattern == EMPTY_SET_ID)
     return out;
   uint8_t ctx = ctx_at(mc.input, 0, mc.cflags, mc.eflags);
   if (mc.pool.is_nullable(pattern, ctx)) {
-    out.status = MatchResult::Match;
+    out.status = FastMatchStatus::Match;
     out.end_ctx = ctx;
     return out;
   }
 
   // Unanchored substring search: at each byte, step active partial matches via
-  // derivative_impl() and union with pattern so a new match can begin at the
-  // next boundary position (equivalent to matching .* . pattern without
+  // derivative_with_flush() and union with pattern so a new match can begin at
+  // the next boundary position (equivalent to matching .* . pattern without
   // constructing a prefix wildcard node).
   ExprId state = pattern;
   for (size_t pos = 0; pos < mc.input.size(); ++pos) {
-    ErrorOr<ExprId> d = derivative_impl(
-        state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
-    if (!d.has_value()) {
-      LIBC_ASSERT(d.error() == REG_ESPACE);
-      out.status = MatchResult::OutOfMemory;
+    ExprId d = EMPTY_SET_ID;
+    FastMatchStatus st = derivative_with_flush(
+        mc, state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
+    if (st != FastMatchStatus::Match) {
+      out.status = st;
       return out;
     }
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
-    if (mc.pool.is_nullable(*d, ctx) || mc.pool.is_nullable(pattern, ctx)) {
-      out.status = MatchResult::Match;
+    if (mc.pool.is_nullable(d, ctx) || mc.pool.is_nullable(pattern, ctx)) {
+      out.status = FastMatchStatus::Match;
       out.end_pos = pos + 1;
-      out.active_state = *d;
+      out.active_state = d;
       out.end_ctx = ctx;
       return out;
     }
-    ErrorOr<ExprId> next = mc.pool.make_alt(pattern, *d);
-    if (!next.has_value()) {
-      LIBC_ASSERT(next.error() == REG_ESPACE);
-      out.status = MatchResult::OutOfMemory;
+    ExprId next = EMPTY_SET_ID;
+    st = make_alt_with_flush(mc, pattern, d, next);
+    if (st != FastMatchStatus::Match) {
+      out.status = st;
       return out;
     }
-    state = *next;
+    state = next;
+    st = maybe_flush_after_step(mc, state);
+    if (st != FastMatchStatus::Match) {
+      out.status = st;
+      return out;
+    }
   }
   return out;
 }
 
 // Steps the partial matches in state, which all started before first_end,
-// without starting new ones, until none is left.  Returns the last offset at
-// which one of them matched (the horizon), or first_end if none did.  No match
-// that starts before first_end can end after the horizon.
-ErrorOr<size_t> find_match_horizon(const MatchCtx &mc, ExprId state,
-                                   size_t first_end, uint8_t ctx) {
+// without starting new ones, until none is left.  Writes the last offset at
+// which one of them matched (the horizon) to out_horizon.
+LIBC_NOINLINE FastMatchStatus find_match_horizon(MatchCtx &mc, ExprId state,
+                                                 size_t first_end, uint8_t ctx,
+                                                 size_t &out_horizon) {
   size_t horizon = first_end;
   for (size_t pos = first_end; pos < mc.input.size(); ++pos) {
     if (state == EMPTY_SET_ID || state == EMPTY_STR_ID)
       break;
-    ErrorOr<ExprId> d = derivative_impl(
-        state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
-    if (!d.has_value()) {
-      LIBC_ASSERT(d.error() == REG_ESPACE);
-      return Error(d.error());
-    }
-    state = *d;
+    ExprId d = EMPTY_SET_ID;
+    FastMatchStatus st = derivative_with_flush(
+        mc, state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
+    if (st != FastMatchStatus::Match)
+      return st;
+    state = d;
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
     if (mc.pool.is_nullable(state, ctx))
       horizon = pos + 1;
+    st = maybe_flush_after_step(mc, state);
+    if (st != FastMatchStatus::Match)
+      return st;
   }
-  return horizon;
+  out_horizon = horizon;
+  return FastMatchStatus::Match;
 }
 
-// Scans backward from horizon with the reversed pattern and returns the lowest
-// offset at which a match ending in [first_end, horizon] starts.  No match
-// ends before first_end, so backward matches are only started at offsets >=
-// first_end; below it the scan stops once none is left.
-ErrorOr<size_t> find_leftmost_start(const MatchCtx &mc, ExprId reversed_pattern,
-                                    size_t first_end, size_t horizon) {
+// Scans backward from horizon with the reversed pattern and writes the lowest
+// offset at which a match ending in [first_end, horizon] starts to out_start.
+LIBC_NOINLINE FastMatchStatus find_leftmost_start(MatchCtx &mc,
+                                                  ExprId reversed_pattern,
+                                                  size_t first_end,
+                                                  size_t horizon,
+                                                  size_t &out_start) {
   LIBC_ASSERT(first_end >= 1 && first_end <= horizon &&
               horizon <= mc.input.size());
-  // A match ends at first_end, so one starts at or before it.  The answer is
-  // first_end itself, for an empty match there, unless the scan finds a lower
-  // start.
   size_t start = first_end;
   ExprId rev_state = reversed_pattern;
   uint8_t rctx = rev_ctx_at(mc.input, horizon, mc.cflags, mc.eflags);
@@ -474,80 +578,828 @@ ErrorOr<size_t> find_leftmost_start(const MatchCtx &mc, ExprId reversed_pattern,
   // src/__support/CPP/.
   for (size_t pos = horizon; pos > 0; --pos) {
     const size_t prev = pos - 1;
-    ErrorOr<ExprId> d =
-        derivative_impl(rev_state, static_cast<uint8_t>(mc.input[prev]),
-                        mc.pool, rctx, mc.stack);
-    if (!d.has_value()) {
-      LIBC_ASSERT(d.error() == REG_ESPACE);
-      return Error(d.error());
-    }
+    ExprId d = EMPTY_SET_ID;
+    FastMatchStatus st = derivative_with_flush(
+        mc, rev_state, static_cast<uint8_t>(mc.input[prev]), rctx, d);
+    if (st != FastMatchStatus::Match)
+      return st;
     rctx = rev_ctx_at(mc.input, prev, mc.cflags, mc.eflags);
     if (prev >= first_end) {
-      // A match can also end at prev, so add a backward match that starts
-      // there.  Nothing is recorded: a match that starts at or after first_end
-      // cannot lower start.
-      ErrorOr<ExprId> next = mc.pool.make_alt(reversed_pattern, *d);
-      if (!next.has_value()) {
-        LIBC_ASSERT(next.error() == REG_ESPACE);
-        return Error(next.error());
-      }
-      rev_state = *next;
+      ExprId next = EMPTY_SET_ID;
+      st = make_alt_with_flush(mc, reversed_pattern, d, next);
+      if (st != FastMatchStatus::Match)
+        return st;
+      rev_state = next;
     } else {
-      if (mc.pool.is_nullable(*d, rctx))
+      if (mc.pool.is_nullable(d, rctx))
         start = prev;
-      rev_state = *d;
+      rev_state = d;
       if (rev_state == EMPTY_SET_ID || rev_state == EMPTY_STR_ID)
         break;
     }
+    st = maybe_flush_after_step(mc, rev_state);
+    if (st != FastMatchStatus::Match)
+      return st;
   }
-  // If no lower start was found, horizon is first_end and the match that ends
-  // there is empty.
   LIBC_ASSERT(start < first_end ||
               (horizon == first_end &&
                mc.pool.is_nullable(
                    reversed_pattern,
                    rev_ctx_at(mc.input, first_end, mc.cflags, mc.eflags))));
-  return start;
+  out_start = start;
+  return FastMatchStatus::Match;
 }
 
-// Anchored forward scan from start, where a match is known to start.  Returns
-// the last offset at which pattern matches, which is the end of the longest
-// match that starts at start.
-ErrorOr<size_t> find_longest_end(const MatchCtx &mc, ExprId pattern,
-                                 size_t start) {
+// Anchored forward scan from start, where a match is known to start.  Writes
+// the last offset at which pattern matches to out_end.
+LIBC_NOINLINE FastMatchStatus find_longest_end(MatchCtx &mc, ExprId pattern,
+                                               size_t start, size_t &out_end) {
   LIBC_ASSERT(start <= mc.input.size());
   ExprId fwd_state = pattern;
   uint8_t ctx = ctx_at(mc.input, start, mc.cflags, mc.eflags);
-  // A match starts at start.  The answer is start itself, for an empty match,
-  // unless the scan finds a later end.
   size_t end = start;
 
   for (size_t pos = start; pos < mc.input.size(); ++pos) {
-    // A star over every byte value matches the rest of the input.
     if (is_universal_star(fwd_state, mc.pool)) {
       end = mc.input.size();
       break;
     }
     if (fwd_state == EMPTY_STR_ID)
       break;
-    ErrorOr<ExprId> d = derivative_impl(
-        fwd_state, static_cast<uint8_t>(mc.input[pos]), mc.pool, ctx, mc.stack);
-    if (!d.has_value()) {
-      LIBC_ASSERT(d.error() == REG_ESPACE);
-      return Error(d.error());
-    }
-    fwd_state = *d;
+    ExprId d = EMPTY_SET_ID;
+    FastMatchStatus st = derivative_with_flush(
+        mc, fwd_state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
+    if (st != FastMatchStatus::Match)
+      return st;
+    fwd_state = d;
     if (fwd_state == EMPTY_SET_ID)
       break;
     ctx = ctx_at(mc.input, pos + 1, mc.cflags, mc.eflags);
     if (mc.pool.is_nullable(fwd_state, ctx))
       end = pos + 1;
+    st = maybe_flush_after_step(mc, fwd_state);
+    if (st != FastMatchStatus::Match)
+      return st;
   }
-  // If no later end was found, the match that starts at start is empty.
   LIBC_ASSERT(end > start ||
               mc.pool.is_nullable(
                   pattern, ctx_at(mc.input, start, mc.cflags, mc.eflags)));
+  out_end = end;
+  return FastMatchStatus::Match;
+}
+
+// Hard cap on lock-free Antimirov / Bit-Vector NFA states compiled from Gen-0.
+constexpr size_t MAX_ANTIMIROV_STATES = 16384;
+constexpr size_t INITIAL_NFA_CAPACITY = 32;
+
+// 256-bit shift-register counter for 1-byte bounded repetitions B{min, max}
+// (0 <= min, max <= 255), implementing OOPSLA 2020/2023 Bit-Vector Automata.
+struct CountVec256 {
+  cpp::array<uint64_t, 4> w{};
+
+  constexpr void clear() { w = {}; }
+
+  constexpr bool empty() const { return (w[0] | w[1] | w[2] | w[3]) == 0; }
+
+  constexpr void set(uint16_t bit) {
+    LIBC_ASSERT(bit < 256);
+    w[bit >> 6] |= uint64_t(1) << (bit & 63);
+  }
+
+  constexpr bool test(uint16_t bit) const {
+    LIBC_ASSERT(bit < 256);
+    return ((w[bit >> 6] >> (bit & 63)) & 1) != 0;
+  }
+
+  constexpr void operator|=(const CountVec256 &other) {
+    for (size_t i = 0; i < 4; ++i)
+      w[i] |= other.w[i];
+  }
+
+  static constexpr CountVec256 prefix_mask(uint16_t hi) {
+    LIBC_ASSERT(hi < 256);
+    CountVec256 m;
+    const size_t top = hi >> 6;
+    for (size_t i = 0; i < top; ++i)
+      m.w[i] = ~uint64_t(0);
+    m.w[top] = (~uint64_t(0)) >> (63 - (hi & 63));
+    return m;
+  }
+
+  constexpr CountVec256 shift_left_1_clamped(uint16_t lim) const {
+    LIBC_ASSERT(lim < 256);
+    CountVec256 out;
+    out.w[3] = (w[3] << 1) | (w[2] >> 63);
+    out.w[2] = (w[2] << 1) | (w[1] >> 63);
+    out.w[1] = (w[1] << 1) | (w[0] >> 63);
+    out.w[0] = (w[0] << 1);
+    const CountVec256 mask = prefix_mask(lim);
+    for (size_t i = 0; i < 4; ++i)
+      out.w[i] &= mask.w[i];
+    return out;
+  }
+
+  constexpr bool any_in_range(uint16_t lo, uint16_t hi) const {
+    LIBC_ASSERT(lo <= hi && hi < 256);
+    const CountVec256 hi_mask = prefix_mask(hi);
+    if (lo == 0) {
+      return ((w[0] & hi_mask.w[0]) | (w[1] & hi_mask.w[1]) |
+              (w[2] & hi_mask.w[2]) | (w[3] & hi_mask.w[3])) != 0;
+    }
+    const CountVec256 lo_mask = prefix_mask(static_cast<uint16_t>(lo - 1));
+    return ((w[0] & (hi_mask.w[0] & ~lo_mask.w[0])) |
+            (w[1] & (hi_mask.w[1] & ~lo_mask.w[1])) |
+            (w[2] & (hi_mask.w[2] & ~lo_mask.w[2])) |
+            (w[3] & (hi_mask.w[3] & ~lo_mask.w[3]))) != 0;
+  }
+};
+
+enum class NfaKind : uint8_t {
+  Dead,
+  Accept,
+  Literal,
+  ByteSet,
+  Anchor,
+  Split,
+  BitVecRepeat,
+};
+
+struct NfaState {
+  NfaKind kind = NfaKind::Dead;
+  uint8_t data8_a = 0; // Literal.lo or Anchor.mask
+  uint8_t data8_b = 0; // Literal.hi
+  uint8_t bv_min = 0;
+  uint16_t bv_max = 0;
+  uint16_t bv_idx = 0;
+  uint32_t out1 = 0;
+  uint32_t out2 = 0; // Split.out2, ByteSet id, or UINT32_MAX for Literal BV
+
+  static constexpr NfaState make_accept() {
+    NfaState s;
+    s.kind = NfaKind::Accept;
+    return s;
+  }
+  static constexpr NfaState make_literal(uint8_t lo, uint8_t hi, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::Literal;
+    s.data8_a = lo;
+    s.data8_b = hi;
+    s.out1 = out;
+    return s;
+  }
+  static constexpr NfaState make_byte_set(uint32_t bs_id, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::ByteSet;
+    s.out1 = out;
+    s.out2 = bs_id;
+    return s;
+  }
+  static constexpr NfaState make_anchor(uint8_t mask, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::Anchor;
+    s.data8_a = mask;
+    s.out1 = out;
+    return s;
+  }
+  static constexpr NfaState make_split(uint32_t o1, uint32_t o2) {
+    NfaState s;
+    s.kind = NfaKind::Split;
+    s.out1 = o1;
+    s.out2 = o2;
+    return s;
+  }
+  static constexpr NfaState make_bv_lit(uint8_t lo, uint8_t hi, uint8_t min_r,
+                                        uint16_t max_r, uint16_t idx,
+                                        uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::BitVecRepeat;
+    s.data8_a = lo;
+    s.data8_b = hi;
+    s.bv_min = min_r;
+    s.bv_max = max_r;
+    s.bv_idx = idx;
+    s.out1 = out;
+    s.out2 = UINT32_MAX;
+    return s;
+  }
+  static constexpr NfaState make_bv_set(uint32_t bs_id, uint8_t min_r,
+                                        uint16_t max_r, uint16_t idx,
+                                        uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::BitVecRepeat;
+    s.bv_min = min_r;
+    s.bv_max = max_r;
+    s.bv_idx = idx;
+    s.out1 = out;
+    s.out2 = bs_id;
+    return s;
+  }
+};
+static_assert(sizeof(NfaState) == 16);
+
+struct CompileTask {
+  ExprId id;
+  uint32_t entry;
+  uint32_t exit;
+
+  CompileTask() = default;
+  constexpr CompileTask(ExprId expr_id, uint32_t en, uint32_t ex)
+      : id(expr_id), entry(en), exit(ex) {}
+};
+static_assert(cpp::is_trivially_constructible<CompileTask>::value);
+
+// Compiled Thompson + Bit-Vector NFA built strictly from immutable Gen-0 AST
+// nodes (zero lock, zero pool mutation).
+struct AntimirovNFA {
+  cpp::unique_ptr<NfaState[]> states;
+  uint32_t num_states = 0;
+  uint32_t cap = 0;
+  uint32_t start = 0;
+  uint32_t accept = 0;
+  uint16_t num_bvs = 0;
+
+  AntimirovNFA() = default;
+  AntimirovNFA(AntimirovNFA &&) = delete;
+  AntimirovNFA &operator=(AntimirovNFA &&) = delete;
+
+  bool alloc_state(uint32_t &out_id) {
+    if (num_states >= MAX_ANTIMIROV_STATES)
+      return false;
+    if (num_states == cap) {
+      const size_t new_cap =
+          (cap == 0) ? INITIAL_NFA_CAPACITY
+                     : cpp::min<size_t>(static_cast<size_t>(cap) * 2,
+                                        MAX_ANTIMIROV_STATES);
+      auto buf = make_unique<NfaState[]>(new_cap);
+      if (!buf)
+        return false;
+      for (uint32_t i = 0; i < num_states; ++i)
+        buf[i] = states[i];
+      states = buf.take_unique();
+      cap = static_cast<uint32_t>(new_cap);
+    }
+    out_id = num_states;
+    ++num_states;
+    return true;
+  }
+
+  bool compile(const ExprPool &pool, ExprId root) {
+    if (!alloc_state(start) || !alloc_state(accept))
+      return false;
+    states[accept] = NfaState::make_accept();
+
+    FrameStack<CompileTask, 8, MAX_ANTIMIROV_STATES> tasks;
+    if (!tasks.push(CompileTask(root, start, accept)))
+      return false;
+
+    while (!tasks.empty()) {
+      const CompileTask t = tasks.top();
+      tasks.pop();
+      const Expr e = pool.get_base(t.id);
+      switch (e.kind) {
+      case ExprKind::EmptySet:
+        states[t.entry] = NfaState{};
+        break;
+      case ExprKind::EmptyStr:
+        states[t.entry] = NfaState::make_anchor(ANCHOR_NONE, t.exit);
+        break;
+      case ExprKind::Literal:
+        states[t.entry] = NfaState::make_literal(e.lit.lo, e.lit.hi, t.exit);
+        break;
+      case ExprKind::ByteSet:
+        states[t.entry] = NfaState::make_byte_set(e.byte_set_id, t.exit);
+        break;
+      case ExprKind::Anchor:
+        states[t.entry] = NfaState::make_anchor(e.anchor_mask, t.exit);
+        break;
+      case ExprKind::Concat: {
+        uint32_t mid = 0;
+        if (!alloc_state(mid))
+          return false;
+        // Push right before left so right-associated Concat chains stay O(1)
+        // stack depth.
+        if (!tasks.push(CompileTask(e.bin.right, mid, t.exit)) ||
+            !tasks.push(CompileTask(e.bin.left, t.entry, mid)))
+          return false;
+        break;
+      }
+      case ExprKind::Alt: {
+        uint32_t l_en = 0;
+        uint32_t r_en = 0;
+        if (!alloc_state(l_en) || !alloc_state(r_en))
+          return false;
+        states[t.entry] = NfaState::make_split(l_en, r_en);
+        if (!tasks.push(CompileTask(e.bin.right, r_en, t.exit)) ||
+            !tasks.push(CompileTask(e.bin.left, l_en, t.exit)))
+          return false;
+        break;
+      }
+      case ExprKind::Star: {
+        uint32_t b_en = 0;
+        if (!alloc_state(b_en))
+          return false;
+        states[t.entry] = NfaState::make_split(b_en, t.exit);
+        if (!tasks.push(CompileTask(e.body, b_en, t.entry)))
+          return false;
+        break;
+      }
+      case ExprKind::Repeat: {
+        if (e.rep.max == 0) {
+          states[t.entry] = NfaState::make_anchor(ANCHOR_NONE, t.exit);
+          break;
+        }
+        const Expr be = pool.get_base(e.rep.body);
+        const uint16_t lim = (e.rep.max == REPEAT_INF) ? e.rep.min : e.rep.max;
+        if (is_char_matcher(be.kind) && lim <= 255) {
+          const uint16_t idx = num_bvs;
+          ++num_bvs;
+          if (be.kind == ExprKind::Literal) {
+            states[t.entry] = NfaState::make_bv_lit(
+                be.lit.lo, be.lit.hi, static_cast<uint8_t>(e.rep.min),
+                e.rep.max, idx, t.exit);
+          } else {
+            states[t.entry] = NfaState::make_bv_set(
+                be.byte_set_id, static_cast<uint8_t>(e.rep.min), e.rep.max, idx,
+                t.exit);
+          }
+          break;
+        }
+        // Compound or >255 Repeat: unroll iteratively up to
+        // MAX_ANTIMIROV_STATES.
+        uint32_t cur = t.entry;
+        for (uint16_t i = 0; i < e.rep.min; ++i) {
+          uint32_t next_node = t.exit;
+          if (i + 1 < e.rep.min || e.rep.max != e.rep.min) {
+            if (!alloc_state(next_node))
+              return false;
+          }
+          if (!tasks.push(CompileTask(e.rep.body, cur, next_node)))
+            return false;
+          cur = next_node;
+        }
+        if (e.rep.max == REPEAT_INF) {
+          uint32_t b_en = 0;
+          if (!alloc_state(b_en))
+            return false;
+          states[cur] = NfaState::make_split(b_en, t.exit);
+          if (!tasks.push(CompileTask(e.rep.body, b_en, cur)))
+            return false;
+        } else if (e.rep.max > e.rep.min) {
+          for (uint16_t i = e.rep.min; i < e.rep.max; ++i) {
+            uint32_t b_en = 0;
+            if (!alloc_state(b_en))
+              return false;
+            states[cur] = NfaState::make_split(b_en, t.exit);
+            uint32_t next_node = t.exit;
+            if (i + 1 < e.rep.max) {
+              if (!alloc_state(next_node))
+                return false;
+            }
+            if (!tasks.push(CompileTask(e.rep.body, b_en, next_node)))
+              return false;
+            cur = next_node;
+          }
+        }
+        break;
+      }
+      }
+    }
+    return true;
+  }
+};
+
+// Active NFA state set with O(1) generation-stamped clearing and per-state
+// 256-bit counter storage for BitVecRepeat states.
+class AntimirovStateSet {
+  cpp::unique_ptr<uint32_t[]> list;
+  cpp::unique_ptr<uint32_t[]> present_gen;
+  cpp::unique_ptr<CountVec256[]> bvs;
+  uint32_t num_states = 0;
+  uint32_t len = 0;
+  uint32_t gen = 1;
+  bool accept = false;
+
+public:
+  AntimirovStateSet() = default;
+  AntimirovStateSet(AntimirovStateSet &&) = delete;
+  AntimirovStateSet &operator=(AntimirovStateSet &&) = delete;
+
+  [[nodiscard]] bool init(uint32_t n_states, uint16_t n_bvs) {
+    num_states = n_states;
+    auto l = make_unique_for_overwrite<uint32_t[]>(n_states);
+    if (!l)
+      return false;
+    auto p = make_unique<uint32_t[]>(n_states);
+    if (!p)
+      return false;
+    if (n_bvs > 0) {
+      auto b = make_unique<CountVec256[]>(n_bvs);
+      if (!b)
+        return false;
+      bvs = b.take_unique();
+    }
+    list = l.take_unique();
+    present_gen = p.take_unique();
+    len = 0;
+    gen = 1;
+    accept = false;
+    return true;
+  }
+
+  void clear() {
+    len = 0;
+    accept = false;
+    ++gen;
+    if (LIBC_UNLIKELY(gen == 0)) {
+      for (uint32_t i = 0; i < num_states; ++i)
+        present_gen[i] = 0;
+      gen = 1;
+    }
+  }
+
+  void add_state(uint32_t s) {
+    LIBC_ASSERT(s < num_states);
+    if (present_gen[s] != gen) {
+      present_gen[s] = gen;
+      list[len] = s;
+      ++len;
+    }
+  }
+
+  // Ensures BitVecRepeat state s is active in this generation, clearing stale
+  // counter bits from previous generations on first insertion.
+  CountVec256 &add_bv_state(uint32_t s, uint16_t bv_idx) {
+    LIBC_ASSERT(s < num_states);
+    if (present_gen[s] != gen) {
+      present_gen[s] = gen;
+      list[len] = s;
+      ++len;
+      bvs[bv_idx].clear();
+    }
+    return bvs[bv_idx];
+  }
+
+  const CountVec256 &bv_at(uint16_t bv_idx) const { return bvs[bv_idx]; }
+  void mark_accept() { accept = true; }
+  bool has_accept() const { return accept; }
+  bool empty() const { return len == 0; }
+  uint32_t size() const { return len; }
+  uint32_t state_at(uint32_t idx) const { return list[idx]; }
+
+  void swap(AntimirovStateSet &other) {
+    cpp::swap(list, other.list);
+    cpp::swap(present_gen, other.present_gen);
+    cpp::swap(bvs, other.bvs);
+    cpp::swap(num_states, other.num_states);
+    cpp::swap(len, other.len);
+    cpp::swap(gen, other.gen);
+    cpp::swap(accept, other.accept);
+  }
+};
+
+// Reusable caller-local simulation state for AntimirovNFA scans.
+class AntimirovRunner {
+  cpp::unique_ptr<uint32_t[]> enter_gen;
+  cpp::unique_ptr<uint32_t[]> exit_gen;
+  cpp::unique_ptr<uint32_t[]> worklist;
+  uint32_t num_states = 0;
+  uint16_t num_bvs = 0;
+  uint32_t cur_gen = 1;
+  uint32_t wl_len = 0;
+
+  void begin_epsilon_gen() {
+    ++cur_gen;
+    if (LIBC_UNLIKELY(cur_gen == 0)) {
+      for (uint32_t i = 0; i < num_states; ++i)
+        enter_gen[i] = 0;
+      for (uint16_t i = 0; i < num_bvs; ++i)
+        exit_gen[i] = 0;
+      cur_gen = 1;
+    }
+  }
+
+  void push_work(uint32_t u) {
+    LIBC_ASSERT(u < num_states);
+    if (enter_gen[u] != cur_gen) {
+      enter_gen[u] = cur_gen;
+      LIBC_ASSERT(wl_len < num_states);
+      worklist[wl_len] = u;
+      ++wl_len;
+    }
+  }
+
+  void drain_worklist(const AntimirovNFA &nfa, uint8_t ctx,
+                      AntimirovStateSet &target) {
+    while (wl_len > 0) {
+      --wl_len;
+      const uint32_t u = worklist[wl_len];
+      const NfaState &st = nfa.states[u];
+      switch (st.kind) {
+      case NfaKind::Dead:
+        break;
+      case NfaKind::Accept:
+        target.mark_accept();
+        break;
+      case NfaKind::Literal:
+      case NfaKind::ByteSet:
+        target.add_state(u);
+        break;
+      case NfaKind::Anchor:
+        if ((ctx & st.data8_a) == st.data8_a)
+          push_work(st.out1);
+        break;
+      case NfaKind::Split:
+        push_work(st.out2);
+        push_work(st.out1);
+        break;
+      case NfaKind::BitVecRepeat:
+        target.add_bv_state(u, st.bv_idx).set(0);
+        if (st.bv_min == 0 && exit_gen[st.bv_idx] != cur_gen) {
+          exit_gen[st.bv_idx] = cur_gen;
+          push_work(st.out1);
+        }
+        break;
+      }
+    }
+  }
+
+public:
+  AntimirovStateSet cur;
+  AntimirovStateSet next;
+
+  AntimirovRunner() = default;
+  AntimirovRunner(AntimirovRunner &&) = delete;
+  AntimirovRunner &operator=(AntimirovRunner &&) = delete;
+
+  [[nodiscard]] bool init(const AntimirovNFA &nfa) {
+    num_states = nfa.num_states;
+    num_bvs = nfa.num_bvs;
+    if (!cur.init(num_states, num_bvs) || !next.init(num_states, num_bvs))
+      return false;
+    auto eg = make_unique<uint32_t[]>(num_states);
+    if (!eg)
+      return false;
+    auto wl = make_unique_for_overwrite<uint32_t[]>(num_states);
+    if (!wl)
+      return false;
+    if (num_bvs > 0) {
+      auto xg = make_unique<uint32_t[]>(num_bvs);
+      if (!xg)
+        return false;
+      exit_gen = xg.take_unique();
+    }
+    enter_gen = eg.take_unique();
+    worklist = wl.take_unique();
+    cur_gen = 1;
+    wl_len = 0;
+    return true;
+  }
+
+  void start_at(const AntimirovNFA &nfa, uint8_t ctx) {
+    cur.clear();
+    begin_epsilon_gen();
+    wl_len = 0;
+    push_work(nfa.start);
+    drain_worklist(nfa, ctx, cur);
+  }
+
+  // Advances cur across byte c and closes epsilons at ctx_next into next.
+  void step_and_close(const ExprPool &pool, const AntimirovNFA &nfa, uint8_t c,
+                      uint8_t ctx_next) {
+    next.clear();
+    begin_epsilon_gen();
+    wl_len = 0;
+    const uint32_t cur_len = cur.size();
+    for (uint32_t i = 0; i < cur_len; ++i) {
+      const uint32_t s = cur.state_at(i);
+      const NfaState &st = nfa.states[s];
+      switch (st.kind) {
+      case NfaKind::Literal:
+        if (c == st.data8_a || c == st.data8_b)
+          push_work(st.out1);
+        break;
+      case NfaKind::ByteSet:
+        if (pool.get_base_byte_set(st.out2).test(c))
+          push_work(st.out1);
+        break;
+      case NfaKind::BitVecRepeat: {
+        const bool matched = (st.out2 == UINT32_MAX)
+                                 ? (c == st.data8_a || c == st.data8_b)
+                                 : pool.get_base_byte_set(st.out2).test(c);
+        if (matched) {
+          const uint16_t lim =
+              (st.bv_max == REPEAT_INF) ? st.bv_min : st.bv_max;
+          const CountVec256 &prev_bv = cur.bv_at(st.bv_idx);
+          CountVec256 shifted = prev_bv.shift_left_1_clamped(lim);
+          if (st.bv_max == REPEAT_INF && prev_bv.test(st.bv_min))
+            shifted.set(st.bv_min);
+          if (!shifted.empty())
+            next.add_bv_state(s, st.bv_idx) |= shifted;
+        }
+        break;
+      }
+      case NfaKind::Dead:
+      case NfaKind::Accept:
+      case NfaKind::Anchor:
+      case NfaKind::Split:
+        LIBC_ASSERT(false);
+        break;
+      }
+    }
+
+    const uint32_t bv_len = next.size();
+    for (uint32_t i = 0; i < bv_len; ++i) {
+      const uint32_t s = next.state_at(i);
+      const NfaState &st = nfa.states[s];
+      LIBC_ASSERT(st.kind == NfaKind::BitVecRepeat);
+      const uint16_t lim = (st.bv_max == REPEAT_INF) ? st.bv_min : st.bv_max;
+      if (next.bv_at(st.bv_idx).any_in_range(st.bv_min, lim)) {
+        exit_gen[st.bv_idx] = cur_gen;
+        push_work(st.out1);
+      }
+    }
+    drain_worklist(nfa, ctx_next, next);
+  }
+
+  // Unions a fresh start at ctx_next into next (reusing the active cur_gen if
+  // fresh_gen is false, or starting a new generation if accepts_empty_at ran).
+  void add_start_into_next(const AntimirovNFA &nfa, uint8_t ctx_next,
+                           bool fresh_gen) {
+    if (fresh_gen) {
+      begin_epsilon_gen();
+      wl_len = 0;
+    }
+    push_work(nfa.start);
+    drain_worklist(nfa, ctx_next, next);
+  }
+
+  // Returns true iff nfa can reach Accept via epsilons alone at ctx without
+  // mutating cur or next.
+  bool accepts_empty_at(const AntimirovNFA &nfa, uint8_t ctx) {
+    begin_epsilon_gen();
+    wl_len = 0;
+    push_work(nfa.start);
+    while (wl_len > 0) {
+      --wl_len;
+      const uint32_t u = worklist[wl_len];
+      const NfaState &st = nfa.states[u];
+      switch (st.kind) {
+      case NfaKind::Accept:
+        return true;
+      case NfaKind::Anchor:
+        if ((ctx & st.data8_a) == st.data8_a)
+          push_work(st.out1);
+        break;
+      case NfaKind::Split:
+        push_work(st.out2);
+        push_work(st.out1);
+        break;
+      case NfaKind::BitVecRepeat:
+        if (st.bv_min == 0)
+          push_work(st.out1);
+        break;
+      case NfaKind::Dead:
+      case NfaKind::Literal:
+      case NfaKind::ByteSet:
+        break;
+      }
+    }
+    return false;
+  }
+};
+
+// Scan 1 (lock-free): finds the first match end; on Match leaves runner.cur
+// holding partial matches that started strictly before out_end.
+MatchResult antimirov_find_first_match_end(const ExprPool &pool,
+                                           const AntimirovNFA &nfa,
+                                           AntimirovRunner &runner,
+                                           ExprId pattern,
+                                           cpp::string_view input, int cflags,
+                                           int eflags, size_t &out_end) {
+  const Expr pat_expr = pool.get_base(pattern);
+  uint8_t ctx = ctx_at(input, 0, cflags, eflags);
+  runner.start_at(nfa, ctx);
+  if (runner.cur.has_accept()) {
+    out_end = 0;
+    return MatchResult::Match;
+  }
+  for (size_t pos = 0; pos < input.size(); ++pos) {
+    ctx = ctx_at(input, pos + 1, cflags, eflags);
+    runner.step_and_close(pool, nfa, static_cast<uint8_t>(input[pos]), ctx);
+    bool checked_empty = false;
+    bool start_empty = false;
+    if (!runner.next.has_accept()) {
+      if (LIBC_UNLIKELY(pat_expr.has_extended_anchors)) {
+        checked_empty = true;
+        start_empty = runner.accepts_empty_at(nfa, ctx);
+      } else {
+        start_empty = ((pat_expr.nullable_mask >> (ctx & BASIC_ANCHORS_MASK)) &
+                       NULLABLE_NO_ANCHORS) != 0;
+      }
+    }
+    if (runner.next.has_accept() || start_empty) {
+      out_end = pos + 1;
+      runner.cur.swap(runner.next);
+      return MatchResult::Match;
+    }
+    runner.add_start_into_next(nfa, ctx, checked_empty);
+    runner.cur.swap(runner.next);
+  }
+  return MatchResult::NoMatch;
+}
+
+// Scan 2 (lock-free): extends partial matches in runner.cur from first_end to
+// find the horizon.
+size_t antimirov_find_match_horizon(const ExprPool &pool,
+                                    const AntimirovNFA &nfa,
+                                    AntimirovRunner &runner,
+                                    cpp::string_view input, size_t first_end,
+                                    int cflags, int eflags) {
+  size_t horizon = first_end;
+  for (size_t pos = first_end; pos < input.size(); ++pos) {
+    if (runner.cur.empty())
+      break;
+    const uint8_t ctx = ctx_at(input, pos + 1, cflags, eflags);
+    runner.step_and_close(pool, nfa, static_cast<uint8_t>(input[pos]), ctx);
+    if (runner.next.has_accept())
+      horizon = pos + 1;
+    runner.cur.swap(runner.next);
+  }
+  return horizon;
+}
+
+// Scan 3 (lock-free): backward scan from horizon with reversed_pattern to find
+// the leftmost match start.
+MatchResult antimirov_find_leftmost_start(const ExprPool &pool,
+                                          ExprId reversed_pattern,
+                                          cpp::string_view input,
+                                          size_t first_end, size_t horizon,
+                                          int cflags, int eflags,
+                                          size_t &out_start) {
+  AntimirovNFA rev_nfa;
+  if (!rev_nfa.compile(pool, reversed_pattern))
+    return MatchResult::OutOfMemory;
+  auto rev_runner_alloc = make_unique<AntimirovRunner>();
+  if (!rev_runner_alloc || !rev_runner_alloc->init(rev_nfa))
+    return MatchResult::OutOfMemory;
+  AntimirovRunner &rev_runner = *rev_runner_alloc;
+
+  size_t start = first_end;
+  uint8_t rctx = rev_ctx_at(input, horizon, cflags, eflags);
+  rev_runner.start_at(rev_nfa, rctx);
+  for (size_t pos = horizon; pos > 0; --pos) {
+    const size_t prev = pos - 1;
+    rctx = rev_ctx_at(input, prev, cflags, eflags);
+    rev_runner.step_and_close(pool, rev_nfa, static_cast<uint8_t>(input[prev]),
+                              rctx);
+    if (prev >= first_end) {
+      rev_runner.add_start_into_next(rev_nfa, rctx, /*fresh_gen=*/false);
+      rev_runner.cur.swap(rev_runner.next);
+    } else {
+      if (rev_runner.next.has_accept())
+        start = prev;
+      rev_runner.cur.swap(rev_runner.next);
+      if (rev_runner.cur.empty())
+        break;
+    }
+  }
+  out_start = start;
+  return MatchResult::Match;
+}
+
+// Scan 4 (lock-free): anchored forward scan from start to find the longest end.
+size_t antimirov_find_longest_end(const ExprPool &pool, const AntimirovNFA &nfa,
+                                  AntimirovRunner &runner,
+                                  cpp::string_view input, size_t start,
+                                  int cflags, int eflags) {
+  size_t end = start;
+  runner.start_at(nfa, ctx_at(input, start, cflags, eflags));
+  for (size_t pos = start; pos < input.size(); ++pos) {
+    if (runner.cur.empty())
+      break;
+    const uint8_t ctx = ctx_at(input, pos + 1, cflags, eflags);
+    runner.step_and_close(pool, nfa, static_cast<uint8_t>(input[pos]), ctx);
+    if (runner.next.has_accept())
+      end = pos + 1;
+    runner.cur.swap(runner.next);
+  }
   return end;
+}
+
+MatchResult fast_status_to_result(FastMatchStatus st) {
+  switch (st) {
+  case FastMatchStatus::Match:
+    return MatchResult::Match;
+  case FastMatchStatus::NoMatch:
+    return MatchResult::NoMatch;
+  case FastMatchStatus::OutOfMemory:
+    return MatchResult::OutOfMemory;
+  case FastMatchStatus::FallbackNFA:
+    LIBC_ASSERT(false);
+    __builtin_unreachable();
+  }
+  LIBC_ASSERT(false);
+  __builtin_unreachable();
 }
 
 } // namespace
@@ -705,53 +1557,117 @@ ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
   return res;
 }
 
-MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
-                  int cflags, int eflags) {
+FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
+                           cpp::string_view input, int cflags, int eflags) {
   DerivStack stack;
-  const MatchCtx mc{pool, input, cflags, eflags, stack};
+  MatchCtx mc{pool, input, cflags, eflags, stack, 0};
   return find_first_match_end(mc, pattern).status;
 }
 
-// TODO: Known limit, accepted for now and left for a follow-up change.  The
-// states that match_span()'s scans intern share ExprPool::MAX_NODE_LIMIT with
-// the states that match() interns, and nodes are never evicted.  match_span()
-// can therefore return OutOfMemory where match() returns Match, for example
-// "(a|b){12}a" over many different inputs.  Evict derived states, or add a
-// search that does not intern them.
-MatchResult match_span(ExprPool &pool, const ExprId pattern,
-                       const ExprId reversed_pattern, cpp::string_view input,
-                       MatchSpan &span, int cflags, int eflags) {
-  // find_first_match_end() checks pattern.  reversed_pattern must come from
-  // reverse_expr(pattern, pool), so an invalid id is a bug in the caller.
+MatchResult match_antimirov(const ExprPool &pool, const ExprId pattern,
+                            cpp::string_view input, int cflags, int eflags) {
+  if (pattern == EMPTY_SET_ID || pattern == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+  LIBC_ASSERT(pool.is_frozen());
+  AntimirovNFA nfa;
+  if (!nfa.compile(pool, pattern))
+    return MatchResult::OutOfMemory;
+  auto runner = make_unique<AntimirovRunner>();
+  if (!runner || !runner->init(nfa))
+    return MatchResult::OutOfMemory;
+  size_t end_pos = 0;
+  return antimirov_find_first_match_end(pool, nfa, *runner, pattern, input,
+                                        cflags, eflags, end_pos);
+}
+
+MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
+                  int cflags, int eflags) {
+  FastMatchStatus st = match_fast(pool, pattern, input, cflags, eflags);
+  if (st == FastMatchStatus::FallbackNFA)
+    return match_antimirov(pool, pattern, input, cflags, eflags);
+  return fast_status_to_result(st);
+}
+
+FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
+                                const ExprId reversed_pattern,
+                                cpp::string_view input, MatchSpan &span,
+                                int cflags, int eflags) {
   LIBC_ASSERT(pool.is_valid_input(reversed_pattern));
 
   DerivStack stack;
-  const MatchCtx mc{pool, input, cflags, eflags, stack};
+  MatchCtx mc{pool, input, cflags, eflags, stack, 0};
   const FirstMatchEnd first = find_first_match_end(mc, pattern);
-  if (first.status != MatchResult::Match)
+  if (first.status != FastMatchStatus::Match)
     return first.status;
 
-  // If the earliest match ends at offset 0, a match starts at 0 and none can
-  // start further left.  Otherwise find where the leftmost match starts.
   size_t start = 0;
   if (first.end_pos > 0) {
-    ErrorOr<size_t> horizon = find_match_horizon(mc, first.active_state,
-                                                 first.end_pos, first.end_ctx);
-    if (!horizon.has_value())
-      return MatchResult::OutOfMemory;
-    ErrorOr<size_t> leftmost =
-        find_leftmost_start(mc, reversed_pattern, first.end_pos, *horizon);
-    if (!leftmost.has_value())
-      return MatchResult::OutOfMemory;
-    start = *leftmost;
+    size_t horizon = 0;
+    FastMatchStatus st = find_match_horizon(
+        mc, first.active_state, first.end_pos, first.end_ctx, horizon);
+    if (st != FastMatchStatus::Match)
+      return st;
+    st = find_leftmost_start(mc, reversed_pattern, first.end_pos, horizon,
+                             start);
+    if (st != FastMatchStatus::Match)
+      return st;
   }
 
-  ErrorOr<size_t> end = find_longest_end(mc, pattern, start);
-  if (!end.has_value())
+  size_t end = 0;
+  FastMatchStatus st = find_longest_end(mc, pattern, start, end);
+  if (st != FastMatchStatus::Match)
+    return st;
+
+  span = {start, end};
+  return FastMatchStatus::Match;
+}
+
+MatchResult match_span_antimirov(const ExprPool &pool, const ExprId pattern,
+                                 const ExprId reversed_pattern,
+                                 cpp::string_view input, MatchSpan &span,
+                                 int cflags, int eflags) {
+  if (pattern == EMPTY_SET_ID || pattern == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+  LIBC_ASSERT(pool.is_frozen());
+  AntimirovNFA fwd_nfa;
+  if (!fwd_nfa.compile(pool, pattern))
+    return MatchResult::OutOfMemory;
+  auto runner = make_unique<AntimirovRunner>();
+  if (!runner || !runner->init(fwd_nfa))
     return MatchResult::OutOfMemory;
 
-  span = {start, *end};
+  size_t first_end = 0;
+  MatchResult res = antimirov_find_first_match_end(
+      pool, fwd_nfa, *runner, pattern, input, cflags, eflags, first_end);
+  if (res != MatchResult::Match)
+    return res;
+
+  size_t start = 0;
+  if (first_end > 0) {
+    const size_t horizon = antimirov_find_match_horizon(
+        pool, fwd_nfa, *runner, input, first_end, cflags, eflags);
+    res =
+        antimirov_find_leftmost_start(pool, reversed_pattern, input, first_end,
+                                      horizon, cflags, eflags, start);
+    if (res != MatchResult::Match)
+      return res;
+  }
+
+  const size_t end = antimirov_find_longest_end(pool, fwd_nfa, *runner, input,
+                                                start, cflags, eflags);
+  span = {start, end};
   return MatchResult::Match;
+}
+
+MatchResult match_span(ExprPool &pool, const ExprId pattern,
+                       const ExprId reversed_pattern, cpp::string_view input,
+                       MatchSpan &span, int cflags, int eflags) {
+  FastMatchStatus st = match_span_fast(pool, pattern, reversed_pattern, input,
+                                       span, cflags, eflags);
+  if (st == FastMatchStatus::FallbackNFA)
+    return match_span_antimirov(pool, pattern, reversed_pattern, input, span,
+                                cflags, eflags);
+  return fast_status_to_result(st);
 }
 
 } // namespace regex

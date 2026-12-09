@@ -207,6 +207,27 @@ bool ExprPool::allocate_block() {
   return true;
 }
 
+bool ExprPool::allocate_gen1_block() {
+  if (gen1_block_count == gen1_block_capacity) {
+    size_t new_cap = gen1_block_capacity == 0
+                         ? INITIAL_BLOCKS_CAPACITY
+                         : gen1_block_capacity * GROWTH_FACTOR;
+    auto new_blocks = make_unique<cpp::unique_ptr<Block>[]>(new_cap);
+    if (!new_blocks)
+      return false;
+    for (size_t i = 0; i < gen1_block_count; ++i)
+      new_blocks[i] = cpp::move(gen1_blocks[i]);
+    gen1_blocks = new_blocks.take_unique();
+    gen1_block_capacity = new_cap;
+  }
+  auto blk = make_unique<Block>();
+  if (!blk)
+    return false;
+  gen1_blocks[gen1_block_count] = blk.take_unique();
+  ++gen1_block_count;
+  return true;
+}
+
 bool ExprPool::grow_hashtable() {
   size_t new_cap = hashtable_capacity * GROWTH_FACTOR;
   auto new_table = make_unique<ExprId[]>(new_cap);
@@ -234,7 +255,7 @@ ErrorOr<ExprId> ExprPool::intern(Expr e) {
     return *bucket;
 
   // Admission Control: Check the hard limit on AST nodes.
-  if (node_count >= MAX_NODE_LIMIT)
+  if (node_count >= node_limit)
     return Error(REG_ESPACE);
 
   if (node_count >= max_hashtable_nodes()) {
@@ -243,10 +264,19 @@ ErrorOr<ExprId> ExprPool::intern(Expr e) {
     bucket = &find_bucket(hashtable_slots(), e);
   }
 
-  // Arena Allocation: If no matching node found, allocate a stable slot.
-  if (node_count == block_count * NODES_PER_BLOCK) {
-    if (!allocate_block())
-      return Error(REG_ESPACE);
+  // Arena Allocation: If no matching node found, allocate a stable slot in
+  // Gen-0 (before freeze) or Gen-1 (after freeze).
+  if (!frozen) {
+    if (node_count == block_count * NODES_PER_BLOCK) {
+      if (!allocate_block())
+        return Error(REG_ESPACE);
+    }
+  } else {
+    const size_t g1_count = static_cast<size_t>(node_count - base_node_count);
+    if (g1_count == gen1_block_count * NODES_PER_BLOCK) {
+      if (!allocate_gen1_block())
+        return Error(REG_ESPACE);
+    }
   }
 
   // Node Initialisation: Copy the structural definition into the arena.
@@ -255,6 +285,185 @@ ErrorOr<ExprId> ExprPool::intern(Expr e) {
   slot_at(new_id) = e;
   *bucket = new_id;
   return new_id;
+}
+
+void ExprPool::reset_to_base_generation() {
+  if (!frozen)
+    return;
+  if (node_count == base_node_count && gen1_byte_set_count == 0)
+    return;
+  for (size_t b = 0; b < gen1_block_count; ++b)
+    gen1_blocks[b].reset();
+  gen1_block_count = 0;
+  gen1_byte_sets.reset();
+  gen1_byte_set_capacity = 0;
+  gen1_byte_set_count = 0;
+  node_count = base_node_count;
+  if (!hashtable)
+    return;
+  for (ExprId &slot : hashtable_slots())
+    slot = INVALID_EXPR_ID;
+  for (ExprId id = 1; id <= base_node_count; ++id)
+    find_bucket(hashtable_slots(), slot_at(id)) = id;
+}
+
+void ExprPool::flush_runtime_generation(cpp::span<ExprId> roots) {
+  if (!frozen || !hashtable || node_count <= base_node_count)
+    return;
+  if (roots.empty()) {
+    reset_to_base_generation();
+    return;
+  }
+
+  const ExprId old_count = node_count;
+  const size_t num_gen1 = static_cast<size_t>(old_count - base_node_count);
+  LIBC_ASSERT(hashtable_capacity >= num_gen1);
+
+  // Reuse the cleared hash table buffer as a zero-allocation mark/remap table
+  // indexed by (id - base_node_count - 1).
+  ExprId *remap = hashtable.get();
+  for (size_t i = 0; i < num_gen1; ++i)
+    remap[i] = INVALID_EXPR_ID;
+
+  auto mark = [&](ExprId id) {
+    if (id > base_node_count) {
+      LIBC_ASSERT(id <= old_count);
+      remap[static_cast<size_t>(id - base_node_count - 1)] = 1;
+    }
+  };
+
+  for (ExprId r : roots)
+    mark(r);
+
+  // Single downward topological mark pass (every child has child_id < id).
+  for (ExprId id = old_count; id > base_node_count; --id) {
+    if (remap[static_cast<size_t>(id - base_node_count - 1)] == INVALID_EXPR_ID)
+      continue;
+    const Expr e = slot_at(id);
+    switch (e.kind) {
+    case ExprKind::Concat:
+    case ExprKind::Alt:
+      mark(e.bin.left);
+      mark(e.bin.right);
+      break;
+    case ExprKind::Star:
+      mark(e.body);
+      break;
+    case ExprKind::Repeat:
+      mark(e.rep.body);
+      break;
+    case ExprKind::EmptySet:
+    case ExprKind::EmptyStr:
+    case ExprKind::Literal:
+    case ExprKind::Anchor:
+    case ExprKind::ByteSet:
+      break;
+    }
+  }
+
+  // Single upward order-preserving compaction pass: monotone ID mapping keeps
+  // every sorted Alt spine canonical without re-sorting.
+  auto map_id = [&](ExprId id) -> ExprId {
+    if (id <= base_node_count)
+      return id;
+    return remap[static_cast<size_t>(id - base_node_count - 1)];
+  };
+
+  ExprId next_id = base_node_count;
+  for (ExprId id = base_node_count + 1; id <= old_count; ++id) {
+    const size_t idx = static_cast<size_t>(id - base_node_count - 1);
+    if (remap[idx] == INVALID_EXPR_ID)
+      continue;
+    Expr e = slot_at(id);
+    switch (e.kind) {
+    case ExprKind::Concat:
+    case ExprKind::Alt:
+      e.bin.left = map_id(e.bin.left);
+      e.bin.right = map_id(e.bin.right);
+      break;
+    case ExprKind::Star:
+      e.body = map_id(e.body);
+      break;
+    case ExprKind::Repeat:
+      e.rep.body = map_id(e.rep.body);
+      break;
+    case ExprKind::EmptySet:
+    case ExprKind::EmptyStr:
+    case ExprKind::Literal:
+    case ExprKind::Anchor:
+    case ExprKind::ByteSet:
+      break;
+    }
+    e.hash = hash_expr(e, hash_seed);
+    ++next_id;
+    remap[idx] = next_id;
+    slot_at(next_id) = e;
+  }
+
+  for (ExprId &r : roots)
+    r = map_id(r);
+
+  node_count = next_id;
+  const size_t live_gen1 = static_cast<size_t>(node_count - base_node_count);
+  const size_t needed_blocks =
+      (live_gen1 + NODES_PER_BLOCK - 1) / NODES_PER_BLOCK;
+  for (size_t b = needed_blocks; b < gen1_block_count; ++b)
+    gen1_blocks[b].reset();
+  gen1_block_count = needed_blocks;
+
+  // Compact Gen-1 ByteSets in place using the cleared hash table buffer so
+  // repeated flushes never accumulate dead runtime character sets.
+  if (gen1_byte_set_count > 0) {
+    if (live_gen1 == 0) {
+      gen1_byte_sets.reset();
+      gen1_byte_set_capacity = 0;
+      gen1_byte_set_count = 0;
+    } else {
+      LIBC_ASSERT(hashtable_capacity >= gen1_byte_set_count);
+      uint32_t *bs_remap = hashtable.get();
+      for (size_t i = 0; i < gen1_byte_set_count; ++i)
+        bs_remap[i] = UINT32_MAX;
+      for (ExprId id = base_node_count + 1; id <= node_count; ++id) {
+        const Expr e = slot_at(id);
+        if (e.kind == ExprKind::ByteSet &&
+            e.byte_set_id >= base_byte_set_count) {
+          const size_t g1_bs =
+              static_cast<size_t>(e.byte_set_id) - base_byte_set_count;
+          LIBC_ASSERT(g1_bs < gen1_byte_set_count);
+          bs_remap[g1_bs] = 1;
+        }
+      }
+      size_t next_bs = 0;
+      for (size_t i = 0; i < gen1_byte_set_count; ++i) {
+        if (bs_remap[i] == UINT32_MAX)
+          continue;
+        if (next_bs != i)
+          gen1_byte_sets[next_bs] = gen1_byte_sets[i];
+        bs_remap[i] = static_cast<uint32_t>(base_byte_set_count + next_bs);
+        ++next_bs;
+      }
+      for (ExprId id = base_node_count + 1; id <= node_count; ++id) {
+        Expr &e = slot_at(id);
+        if (e.kind == ExprKind::ByteSet &&
+            e.byte_set_id >= base_byte_set_count) {
+          e.byte_set_id = bs_remap[static_cast<size_t>(e.byte_set_id) -
+                                   base_byte_set_count];
+          e.hash = hash_expr(e, hash_seed);
+        }
+      }
+      gen1_byte_set_count = next_bs;
+      if (next_bs == 0) {
+        gen1_byte_sets.reset();
+        gen1_byte_set_capacity = 0;
+      }
+    }
+  }
+
+  // Rebuild hash table in place for Gen-0 + surviving Gen-1 nodes.
+  for (ExprId &slot : hashtable_slots())
+    slot = INVALID_EXPR_ID;
+  for (ExprId id = 1; id <= node_count; ++id)
+    find_bucket(hashtable_slots(), slot_at(id)) = id;
 }
 
 ErrorOr<ExprId> ExprPool::empty_set() {
@@ -293,9 +502,9 @@ bool ExprPool::is_nullable_extended(ExprId id, uint8_t anchor_ctx) const {
 
   auto push_frame = [&](ExprId right, bool is_concat) -> bool {
     if (len == cap) {
-      if (cap >= MAX_NODE_LIMIT)
+      if (cap >= node_limit)
         return false;
-      size_t new_cap = cpp::min(cap * GROWTH_FACTOR, MAX_NODE_LIMIT);
+      size_t new_cap = cpp::min(cap * GROWTH_FACTOR, node_limit);
       auto next = make_unique_for_overwrite<NullFrame[]>(new_cap);
       if (!next)
         return false;
@@ -446,23 +655,53 @@ ErrorOr<ExprId> ExprPool::make_byte_set(const ByteSet &bs) {
     ++bs_id;
   }
 
-  if (byte_set_count == byte_set_capacity) {
-    size_t new_cap = byte_set_capacity == 0 ? INITIAL_BYTE_SETS_CAPACITY
-                                            : byte_set_capacity * GROWTH_FACTOR;
+  if (!frozen) {
+    if (byte_set_count == byte_set_capacity) {
+      size_t new_cap = byte_set_capacity == 0
+                           ? INITIAL_BYTE_SETS_CAPACITY
+                           : byte_set_capacity * GROWTH_FACTOR;
+      auto new_sets = make_unique<ByteSet[]>(new_cap);
+      if (!new_sets)
+        return Error(REG_ESPACE);
+      for (size_t i = 0; i < byte_set_count; ++i)
+        new_sets[i] = byte_sets[i];
+      byte_sets = new_sets.take_unique();
+      byte_set_capacity = new_cap;
+    }
+
+    ErrorOr<ExprId> id = intern(Expr::make_byte_set(bs_id));
+    if (!id.has_value())
+      return id;
+    byte_sets[byte_set_count] = bs;
+    ++byte_set_count;
+    return id;
+  }
+
+  uint32_t g1_id = static_cast<uint32_t>(base_byte_set_count);
+  for (const ByteSet &existing : active_gen1_byte_sets()) {
+    if (existing == bs)
+      return intern(Expr::make_byte_set(g1_id));
+    ++g1_id;
+  }
+
+  if (gen1_byte_set_count == gen1_byte_set_capacity) {
+    size_t new_cap = gen1_byte_set_capacity == 0
+                         ? INITIAL_BYTE_SETS_CAPACITY
+                         : gen1_byte_set_capacity * GROWTH_FACTOR;
     auto new_sets = make_unique<ByteSet[]>(new_cap);
     if (!new_sets)
       return Error(REG_ESPACE);
-    for (size_t i = 0; i < byte_set_count; ++i)
-      new_sets[i] = byte_sets[i];
-    byte_sets = new_sets.take_unique();
-    byte_set_capacity = new_cap;
+    for (size_t i = 0; i < gen1_byte_set_count; ++i)
+      new_sets[i] = gen1_byte_sets[i];
+    gen1_byte_sets = new_sets.take_unique();
+    gen1_byte_set_capacity = new_cap;
   }
 
-  ErrorOr<ExprId> id = intern(Expr::make_byte_set(bs_id));
+  ErrorOr<ExprId> id = intern(Expr::make_byte_set(g1_id));
   if (!id.has_value())
     return id;
-  byte_sets[byte_set_count] = bs;
-  ++byte_set_count;
+  gen1_byte_sets[gen1_byte_set_count] = bs;
+  ++gen1_byte_set_count;
   return id;
 }
 

@@ -17,8 +17,13 @@
 #include "test/UnitTest/Test.h"
 
 #include "hdr/regex_macros.h"
+#include "hdr/stdint_proxy.h"
 #include "hdr/types/regex_t.h"
+#include "hdr/types/regmatch_t.h"
+#include "hdr/types/regoff_t.h"
+#include "hdr/types/size_t.h"
 #include "src/__support/CPP/scope.h"
+#include "src/__support/macros/attributes.h"
 
 using LIBC_NAMESPACE::cpp::scope_exit;
 
@@ -587,6 +592,88 @@ TEST(LlvmLibcRegexTest, PlusAndQuestionQuantifiers) {
   check_err("a{5,2}", REG_BADBR);
   check_err("a{256}", REG_BADBR);
   check_err("(a{255}){255}", REG_ESPACE);
+}
+
+TEST(LlvmLibcRegexTest, GenerationalFlushAndAntimirovFallback) {
+  // Exponential-DFA pattern a.{100} falls back cleanly to the lock-free
+  // Bit-Vector NFA without returning REG_ESPACE.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a.{100}", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+
+    LIBC_CONSTINIT static char input[301]{};
+    for (size_t i = 0; i < 300; ++i)
+      input[i] = ((i % 2) == 0) ? 'a' : 'x';
+    input[300] = '\0';
+
+    regmatch_t pm[1]{};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, input, 1, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(101));
+
+    // Leading non-'a' bytes shift the leftmost match start forward.
+    input[0] = 'z';
+    input[1] = 'z';
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, input, 1, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(2));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(103));
+
+    // Too short (100 bytes total) must not match.
+    input[100] = '\0';
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, input, 1, pm, 0), REG_NOMATCH);
+  }
+
+  // Cache-poisoning regression test (REG-03): a hostile 2,500-byte LFSR
+  // haystack on "(a.{20}b)|(x.{20}y)" must not poison the shared regex_t for
+  // subsequent valid matches.
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(&preg, "(a.{20}b)|(x.{20}y)", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+
+    LIBC_CONSTINIT static char hostile[2501]{};
+    uint32_t lfsr = 0xACE1u;
+    for (size_t i = 0; i < 2500; ++i) {
+      const uint32_t bit =
+          ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1u;
+      lfsr = (lfsr >> 1) | (bit << 15);
+      hostile[i] = (lfsr & 1u) ? 'a' : 'x';
+    }
+    hostile[2500] = '\0';
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, hostile, 0, nullptr, 0),
+              REG_NOMATCH);
+
+    regmatch_t pm[1]{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regexec(&preg, "a01234567890123456789b", 1, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(22));
+  }
+
+  // Compound repeat "(a|b){12}a" across varied inputs with nmatch == 1
+  // exercises generational flush across all four match_span scans without
+  // REG_ESPACE.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "(a|b){12}a", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+
+    char buf[20]{};
+    for (uint32_t mask = 0; mask < 64; ++mask) {
+      buf[0] = 'z';
+      for (size_t i = 0; i < 12; ++i)
+        buf[1 + i] = (((mask * 73u) >> (i % 12)) & 1u) ? 'a' : 'b';
+      buf[13] = 'a';
+      buf[14] = 'z';
+      buf[15] = '\0';
+      regmatch_t pm[1]{};
+      ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, buf, 1, pm, 0), 0);
+      EXPECT_EQ(pm[0].rm_so, regoff_t(1));
+      EXPECT_EQ(pm[0].rm_eo, regoff_t(14));
+    }
+  }
 }
 
 #if defined(LIBC_ADD_NULL_CHECKS)

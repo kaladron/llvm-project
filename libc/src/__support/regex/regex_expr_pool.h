@@ -64,19 +64,35 @@ class ExprPool {
   static constexpr size_t MAX_LOAD_NUMERATOR = 7;
   static constexpr size_t MAX_LOAD_DENOMINATOR = 10;
 
-  /// Directory of allocated blocks.
+  /// Directory of allocated Gen-0 blocks (immutable after freeze).
   cpp::unique_ptr<cpp::unique_ptr<Block>[]> blocks;
   size_t block_capacity = 0;
   size_t block_count = 0;
-  /// Total number of nodes allocated across all blocks.
+  /// Directory of allocated Gen-1 runtime blocks (mutated only under lock).
+  cpp::unique_ptr<cpp::unique_ptr<Block>[]> gen1_blocks;
+  size_t gen1_block_capacity = 0;
+  size_t gen1_block_count = 0;
+  /// Total number of nodes allocated across Gen-0 and Gen-1 blocks.
   ExprId node_count = 0;
+  /// Frozen Gen-0 node count set by freeze_compile_generation().
+  ExprId base_node_count = 0;
+  /// Effective node cap (MAX_NODE_LIMIT by default; raised during
+  /// reverse_expr() so reversed_root does not halve forward pattern capacity).
+  size_t node_limit = MAX_NODE_LIMIT;
   /// Per-pool hash seed mixed once at initialisation to deter hash clustering.
   uint32_t hash_seed = 0;
+  bool frozen = false;
 
-  /// Lazily allocated array of deduplicated 256-bit character sets.
+  /// Lazily allocated array of deduplicated Gen-0 256-bit character sets
+  /// (immutable after freeze).
   cpp::unique_ptr<ByteSet[]> byte_sets;
   size_t byte_set_capacity = 0;
   size_t byte_set_count = 0;
+  size_t base_byte_set_count = 0;
+  /// Separate Gen-1 runtime ByteSet array (freed on reset_to_base_generation).
+  cpp::unique_ptr<ByteSet[]> gen1_byte_sets;
+  size_t gen1_byte_set_capacity = 0;
+  size_t gen1_byte_set_count = 0;
 
   /// Open-addressing hash table storing ExprIds (0 = empty bucket).
   cpp::unique_ptr<ExprId[]> hashtable;
@@ -84,6 +100,10 @@ class ExprPool {
 
   cpp::span<const ByteSet> active_byte_sets() const {
     return {byte_sets.get(), byte_set_count};
+  }
+
+  cpp::span<const ByteSet> active_gen1_byte_sets() const {
+    return {gen1_byte_sets.get(), gen1_byte_set_count};
   }
 
   cpp::span<ExprId> hashtable_slots() {
@@ -103,13 +123,19 @@ class ExprPool {
   /// Single choke point mapping a 1-based ExprId to its 2D block/node slot.
   Expr &slot_at(ExprId id) const {
     LIBC_ASSERT(id != INVALID_EXPR_ID && id <= node_count);
-    size_t idx = static_cast<size_t>(id - 1);
-    return blocks[idx / NODES_PER_BLOCK]->nodes[idx % NODES_PER_BLOCK];
+    if (!frozen || id <= base_node_count) {
+      const size_t idx = static_cast<size_t>(id - 1);
+      return blocks[idx / NODES_PER_BLOCK]->nodes[idx % NODES_PER_BLOCK];
+    }
+    const size_t g1_idx = static_cast<size_t>(id - base_node_count - 1);
+    return gen1_blocks[g1_idx / NODES_PER_BLOCK]
+        ->nodes[g1_idx % NODES_PER_BLOCK];
   }
 
   ExprId &find_bucket(cpp::span<ExprId> table, Expr e) const;
   bool ensure_initialized();
   bool allocate_block();
+  bool allocate_gen1_block();
   bool grow_hashtable();
   bool is_nullable_extended(ExprId id, uint8_t anchor_ctx) const;
 
@@ -136,18 +162,70 @@ class ExprPool {
   ErrorOr<ExprId> insert_into_spine(ExprId item, ExprId spine);
 
 public:
-  /// The maximum number of nodes allowed in the pool to prevent memory
-  /// exhaustion during compilation of highly complex or maliciously crafted
-  /// regular expressions.
+  /// The maximum number of nodes allowed in the pool during forward pattern
+  /// compilation.
   static constexpr size_t MAX_NODE_LIMIT = 10000;
-  static_assert(MAX_NODE_LIMIT < UINT32_MAX,
-                "MAX_NODE_LIMIT must fit in 32-bit ExprId");
+  /// Maximum runtime Generation-1 nodes allowed before triggering an in-place
+  /// zero-allocation topological flush.
+  static constexpr size_t RUNTIME_FLUSH_THRESHOLD = 1024;
+  static_assert(MAX_NODE_LIMIT * 2 < UINT32_MAX,
+                "Node limits must fit in 32-bit ExprId");
 
   constexpr ExprPool() = default;
   // The implicit move operations would move the arrays, but copy their sizes,
   // leaving the source pool in an inconsistent state.
   ExprPool(ExprPool &&) = delete;
   ExprPool &operator=(ExprPool &&) = delete;
+
+  /// Grants an additional compile-time node allowance for reverse_expr() so
+  /// building reversed_root does not halve forward pattern capacity.
+  void grant_reverse_allowance() {
+    LIBC_ASSERT(!frozen);
+    if (node_count <= MAX_NODE_LIMIT)
+      node_limit = MAX_NODE_LIMIT + static_cast<size_t>(node_count);
+  }
+
+  /// Freezes all currently interned nodes and ByteSets as immutable Gen-0.
+  /// Subsequent interning allocates exclusively into Gen-1 storage so Gen-0
+  /// can be read lock-free by Antimirov NFA fallback.
+  [[nodiscard]] bool freeze_compile_generation() {
+    if (frozen)
+      return true;
+    if (!ensure_initialized())
+      return false;
+    frozen = true;
+    base_node_count = node_count;
+    base_byte_set_count = byte_set_count;
+    if (node_limit > MAX_NODE_LIMIT) {
+      const size_t with_headroom =
+          static_cast<size_t>(base_node_count) + RUNTIME_FLUSH_THRESHOLD;
+      node_limit =
+          (with_headroom > MAX_NODE_LIMIT) ? with_headroom : MAX_NODE_LIMIT;
+    }
+    return true;
+  }
+
+  bool is_frozen() const { return frozen; }
+  ExprId base_size() const { return base_node_count; }
+  size_t max_nodes() const { return node_limit; }
+
+  /// Returns true when runtime Gen-1 nodes reached RUNTIME_FLUSH_THRESHOLD or
+  /// the pool's node_limit (and Gen-0 left runtime headroom).
+  bool should_flush() const {
+    if (!frozen || static_cast<size_t>(base_node_count) >= node_limit)
+      return false;
+    return static_cast<size_t>(node_count - base_node_count) >=
+               RUNTIME_FLUSH_THRESHOLD ||
+           static_cast<size_t>(node_count) >= node_limit;
+  }
+
+  /// Zero-allocation in-place topological compaction of Gen-1 nodes reachable
+  /// from roots, updating roots in place and releasing unused Gen-1 blocks.
+  void flush_runtime_generation(cpp::span<ExprId> roots);
+
+  /// Zero-allocation reset discarding all Gen-1 runtime nodes and ByteSets and
+  /// restoring the hash table to Gen-0 so hostile inputs never poison the pool.
+  void reset_to_base_generation();
 
   /// Returns true iff id is an interned node or one of the two constant empty
   /// sentinels (EMPTY_SET_ID / EMPTY_STR_ID) usable before lazy init.
@@ -165,13 +243,35 @@ public:
     return Expr::make_empty_set();
   }
 
+  /// Lock-free read of an immutable Gen-0 AST node (never touches Gen-1 state).
+  Expr get_base(ExprId id) const {
+    if (id == EMPTY_STR_ID)
+      return Expr::make_empty_str();
+    if (id == EMPTY_SET_ID)
+      return Expr::make_empty_set();
+    LIBC_ASSERT(frozen && id != INVALID_EXPR_ID && id <= base_node_count);
+    const size_t idx = static_cast<size_t>(id - 1);
+    return blocks[idx / NODES_PER_BLOCK]->nodes[idx % NODES_PER_BLOCK];
+  }
+
   /// Resolves a ByteSet index to its 256-bit character set.
   const ByteSet &get_byte_set(uint32_t id) const {
-    if (LIBC_UNLIKELY(id >= byte_set_count)) {
-      LIBC_ASSERT(false);
-      static constexpr ByteSet EMPTY_BYTE_SET{};
-      return EMPTY_BYTE_SET;
+    if (!frozen || id < base_byte_set_count) {
+      if (LIBC_LIKELY(id < byte_set_count))
+        return byte_sets[id];
+    } else {
+      const size_t g1_idx = static_cast<size_t>(id) - base_byte_set_count;
+      if (LIBC_LIKELY(g1_idx < gen1_byte_set_count))
+        return gen1_byte_sets[g1_idx];
     }
+    LIBC_ASSERT(false);
+    static constexpr ByteSet EMPTY_BYTE_SET{};
+    return EMPTY_BYTE_SET;
+  }
+
+  /// Lock-free read of an immutable Gen-0 ByteSet (never touches Gen-1 state).
+  const ByteSet &get_base_byte_set(uint32_t id) const {
+    LIBC_ASSERT(frozen && id < base_byte_set_count);
     return byte_sets[id];
   }
 
@@ -191,14 +291,15 @@ public:
   size_t size() const { return node_count; }
 
   /// Returns the number of unique multi-bit ByteSets interned in this pool.
-  size_t num_byte_sets() const { return byte_set_count; }
+  size_t num_byte_sets() const { return byte_set_count + gen1_byte_set_count; }
 
   /// Returns the current heap bytes allocated by this pool.
   size_t allocated_bytes() const {
-    return (block_count * sizeof(Block)) +
-           (block_capacity * sizeof(cpp::unique_ptr<Block>)) +
+    return ((block_count + gen1_block_count) * sizeof(Block)) +
+           ((block_capacity + gen1_block_capacity) *
+            sizeof(cpp::unique_ptr<Block>)) +
            (hashtable_capacity * sizeof(ExprId)) +
-           (byte_set_capacity * sizeof(ByteSet));
+           ((byte_set_capacity + gen1_byte_set_capacity) * sizeof(ByteSet));
   }
 
   // TODO: Use fluent interface (and_then, transform) for these factories once

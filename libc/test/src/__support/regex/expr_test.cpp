@@ -762,3 +762,65 @@ TEST(LlvmLibcRegexExprTest, KleeneAndNullableSubsumption) {
     EXPECT_EQ(chain.alt(tails[i - 1], tails[i]), tails[i]);
   EXPECT_EQ(chain.raw().size(), compiled_nodes);
 }
+
+TEST(LlvmLibcRegexExprTest, GenerationalFreezeFlushAndReset) {
+  ExprBuilder b;
+  const ExprId a = b.lit('a');
+  const ExprId b_lit = b.lit('b');
+  ByteSet bs0;
+  bs0.set('0');
+  bs0.set('1');
+  bs0.set('2');
+  const ExprId base_bs = b.byte_set(bs0);
+  const ExprId base_root = b.cat(a, b.cat(base_bs, b_lit));
+
+  ExprPool &pool = b.raw();
+  ASSERT_TRUE(pool.freeze_compile_generation());
+  EXPECT_TRUE(pool.is_frozen());
+  const ExprId base_count = pool.base_size();
+  EXPECT_EQ(pool.size(), size_t(base_count));
+  EXPECT_TRUE(pool.get_base(base_root) == pool.get(base_root));
+  EXPECT_TRUE(pool.get_base_byte_set(pool.get_base(base_bs).byte_set_id) ==
+              bs0);
+
+  // Allocate dead Gen-1 nodes and a Gen-1 ByteSet, plus one live Gen-1 root.
+  ByteSet bs1;
+  bs1.set('x');
+  bs1.set('y');
+  bs1.set('z');
+  const ExprId g1_dead_bs = b.byte_set(bs1);
+  EXPECT_GT(g1_dead_bs, base_count);
+  for (uint8_t c = 'c'; c <= 'w'; ++c)
+    (void)b.cat(b.lit(c), base_root);
+
+  ByteSet bs2;
+  bs2.set('p');
+  bs2.set('q');
+  bs2.set('r');
+  const ExprId live_bs = b.byte_set(bs2);
+  const ExprId live_alt = b.alt(b.cat(live_bs, b_lit), b.cat(a, live_bs));
+  const size_t before_flush = pool.size();
+  EXPECT_GT(before_flush, size_t(base_count) + 20);
+  EXPECT_EQ(pool.num_byte_sets(), size_t(3));
+
+  ExprId roots[1] = {live_alt};
+  pool.flush_runtime_generation(roots);
+  const ExprId compacted = roots[0];
+  EXPECT_LT(pool.size(), before_flush);
+  EXPECT_GT(pool.size(), size_t(base_count));
+  // Dead Gen-1 ByteSet bs1 was reclaimed while bs0 and bs2 survive.
+  EXPECT_EQ(pool.num_byte_sets(), size_t(2));
+  // Surviving Alt spine stays canonical and hash-consed after compaction.
+  EXPECT_EQ(b.verify_alt_spine(compacted), size_t(2));
+  const ExprId re_live_bs = b.byte_set(bs2);
+  const ExprId re_live_alt =
+      b.alt(b.cat(re_live_bs, b_lit), b.cat(a, re_live_bs));
+  EXPECT_EQ(re_live_alt, compacted);
+
+  // Reset discards all Gen-1 nodes and ByteSets, leaving Gen-0 intact.
+  pool.reset_to_base_generation();
+  EXPECT_EQ(pool.size(), size_t(base_count));
+  EXPECT_EQ(pool.num_byte_sets(), size_t(1));
+  EXPECT_TRUE(pool.get_base(base_root) == pool.get(base_root));
+  EXPECT_EQ(b.cat(a, b.cat(base_bs, b_lit)), base_root);
+}

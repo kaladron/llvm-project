@@ -113,17 +113,17 @@ LLVM_LIBC_FUNCTION(int, regcomp,
 
   const bool has_backrefs = (submatch && submatch->has_backrefs());
   // Build the reversed AST unless REG_NOSUB is set or backreference matching
-  // will handle span extraction directly.
-  // TODO: The reversed AST shares the pool's node limit with the forward AST,
-  // so a large pattern can fail here with REG_ESPACE although it compiles with
-  // REG_NOSUB.  This limit is known and accepted for now.  Give the reversed
-  // AST its own node budget.
+  // will handle span extraction directly.  Grant a dedicated reverse allowance
+  // so reversed_root does not halve the forward pattern node budget.
   if (!has_backrefs && !(cflags & REG_NOSUB)) {
+    internal->pool.grant_reverse_allowance();
     ErrorOr<regex::ExprId> rev = regex::reverse_expr(*root, internal->pool);
     if (!rev.has_value())
       return rev.error();
     internal->reversed_root = *rev;
   }
+  if (!internal->pool.freeze_compile_generation())
+    return REG_ESPACE;
   if (has_backrefs || (!(cflags & REG_NOSUB) && re_nsub > 0))
     internal->submatch = cpp::move(submatch);
 

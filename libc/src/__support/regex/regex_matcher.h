@@ -39,8 +39,46 @@ ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
 /// pool.
 ErrorOr<ExprId> reverse_expr(ExprId id, ExprPool &pool);
 
+/// Outcome of the fast derivative matcher (run under RegexInternal::lock).
+/// FallbackNFA indicates that runtime derivative states exceeded the
+/// generational flush budget and the pool has been reset to Gen-0 so the
+/// caller can release the lock and invoke the lock-free Antimirov NFA fallback.
+enum class FastMatchStatus {
+  Match,
+  NoMatch,
+  OutOfMemory,
+  FallbackNFA,
+};
+
 /// Evaluates whether pattern matches any substring of input using lazy
-/// Brzozowski derivatives.
+/// Brzozowski derivatives with bounded generational Gen-1 flushing.
+FastMatchStatus match_fast(ExprPool &pool, const ExprId pattern,
+                           cpp::string_view input, int cflags = 0,
+                           int eflags = 0);
+
+/// Evaluates a compiled RegexInternal against input under caller lock.
+LIBC_INLINE FastMatchStatus match_fast(RegexInternal &internal,
+                                       cpp::string_view input, int eflags = 0) {
+  return match_fast(internal.pool, internal.root, input, internal.cflags,
+                    eflags);
+}
+
+/// Lock-free bounded-memory Antimirov / Bit-Vector NFA fallback operating
+/// strictly on immutable Gen-0 AST nodes (safe without holding any lock).
+MatchResult match_antimirov(const ExprPool &pool, const ExprId pattern,
+                            cpp::string_view input, int cflags = 0,
+                            int eflags = 0);
+
+/// Lock-free Antimirov fallback for a compiled RegexInternal.
+LIBC_INLINE MatchResult match_antimirov(const RegexInternal &internal,
+                                        cpp::string_view input,
+                                        int eflags = 0) {
+  return match_antimirov(internal.pool, internal.root, input, internal.cflags,
+                         eflags);
+}
+
+/// Evaluates whether pattern matches any substring of input using lazy
+/// Brzozowski derivatives, falling back to match_antimirov on frozen pools.
 MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
                   int cflags = 0, int eflags = 0);
 
@@ -50,10 +88,41 @@ LIBC_INLINE MatchResult match(RegexInternal &internal, cpp::string_view input,
   return match(internal.pool, internal.root, input, internal.cflags, eflags);
 }
 
+/// Finds the POSIX leftmost-longest whole-match byte span [start, end) using
+/// lazy Brzozowski derivatives with bounded generational Gen-1 flushing.
+FastMatchStatus match_span_fast(ExprPool &pool, const ExprId pattern,
+                                const ExprId reversed_pattern,
+                                cpp::string_view input, MatchSpan &span,
+                                int cflags = 0, int eflags = 0);
+
+/// Fast span search for a compiled RegexInternal under caller lock.
+LIBC_INLINE FastMatchStatus match_span_fast(RegexInternal &internal,
+                                            cpp::string_view input,
+                                            MatchSpan &span, int eflags = 0) {
+  return match_span_fast(internal.pool, internal.root, internal.reversed_root,
+                         input, span, internal.cflags, eflags);
+}
+
+/// Lock-free bounded-memory Antimirov / Bit-Vector NFA span search operating
+/// strictly on immutable Gen-0 AST nodes (safe without holding any lock).
+MatchResult match_span_antimirov(const ExprPool &pool, const ExprId pattern,
+                                 const ExprId reversed_pattern,
+                                 cpp::string_view input, MatchSpan &span,
+                                 int cflags = 0, int eflags = 0);
+
+/// Lock-free Antimirov span search for a compiled RegexInternal.
+LIBC_INLINE MatchResult match_span_antimirov(const RegexInternal &internal,
+                                             cpp::string_view input,
+                                             MatchSpan &span, int eflags = 0) {
+  return match_span_antimirov(internal.pool, internal.root,
+                              internal.reversed_root, input, span,
+                              internal.cflags, eflags);
+}
+
 /// Finds the POSIX leftmost-longest whole-match byte span [start, end) of
 /// pattern in input.  reversed_pattern must be reverse_expr(pattern, pool).
-/// Makes up to four linear scans of input and interns the states they reach in
-/// pool, so it can return OutOfMemory where match() returns Match.
+/// On frozen pools, flushes Gen-1 runtime states and falls back to the
+/// Antimirov NFA if state growth exceeds the flush budget.
 /// Leaves span untouched unless MatchResult::Match is returned.
 MatchResult match_span(ExprPool &pool, const ExprId pattern,
                        const ExprId reversed_pattern, cpp::string_view input,

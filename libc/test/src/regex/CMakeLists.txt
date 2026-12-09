@@ -41,8 +41,13 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
       regex_basic_test.cpp
     DEPENDS
       libc.hdr.regex_macros
+      libc.hdr.stdint_proxy
       libc.hdr.types.regex_t
+      libc.hdr.types.regmatch_t
+      libc.hdr.types.regoff_t
+      libc.hdr.types.size_t
       libc.src.__support.CPP.scope
+      libc.src.__support.macros.attributes
       libc.src.regex.regcomp
       libc.src.regex.regexec
       libc.src.regex.regfree
@@ -145,9 +150,11 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
     DEPENDS
       libc.hdr.regex_macros
       libc.hdr.types.regex_t
+      libc.hdr.types.regmatch_t
       libc.hdr.types.size_t
       libc.src.__support.macros.attributes
       libc.src.regex.regcomp
+      libc.src.regex.regexec
       libc.src.regex.regfree
     CXX_STANDARD
       20

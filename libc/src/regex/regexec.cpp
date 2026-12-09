@@ -71,19 +71,40 @@ LLVM_LIBC_FUNCTION(int, regexec,
   // POSIX requires regexec to be thread-safe across concurrent calls sharing a
   // const regex_t*.  Compute string length outside the lock, serialise access
   // to internal->pool during lazy derivative evaluation, then release the lock
-  // before running lock-free submatch extraction and writing caller pmatch.
+  // before running lock-free Antimirov fallback, submatch extraction, or
+  // backreference matching.
   const int match_eflags = eflags & ~REG_STARTEND;
+  auto to_match_result = [](regex::FastMatchStatus st) -> regex::MatchResult {
+    switch (st) {
+    case regex::FastMatchStatus::Match:
+      return regex::MatchResult::Match;
+    case regex::FastMatchStatus::NoMatch:
+      return regex::MatchResult::NoMatch;
+    case regex::FastMatchStatus::OutOfMemory:
+      return regex::MatchResult::OutOfMemory;
+    case regex::FastMatchStatus::FallbackNFA:
+      LIBC_ASSERT(false);
+      __builtin_unreachable();
+    }
+    LIBC_ASSERT(false);
+    __builtin_unreachable();
+  };
+
   const bool use_backtrack =
       internal->submatch && internal->submatch->has_backrefs();
   if (use_backtrack) {
     // Run the O(n) superset derivative prefilter first under internal->lock so
     // non-matching inputs reject in linear time without entering the
     // backtracker.
-    regex::MatchResult pre_res = regex::MatchResult::NoMatch;
+    regex::FastMatchStatus pre_fast = regex::FastMatchStatus::NoMatch;
     {
       cpp::lock_guard guard(internal->lock);
-      pre_res = regex::match(*internal, input, match_eflags);
+      pre_fast = regex::match_fast(*internal, input, match_eflags);
     }
+    regex::MatchResult pre_res =
+        (pre_fast == regex::FastMatchStatus::FallbackNFA)
+            ? regex::match_antimirov(*internal, input, match_eflags)
+            : to_match_result(pre_fast);
     if (pre_res == regex::MatchResult::NoMatch)
       return REG_NOMATCH;
     if (pre_res == regex::MatchResult::OutOfMemory)
@@ -108,11 +129,20 @@ LLVM_LIBC_FUNCTION(int, regexec,
   }
 
   regex::MatchSpan span{};
-  regex::MatchResult res = regex::MatchResult::NoMatch;
+  regex::FastMatchStatus fast_res = regex::FastMatchStatus::NoMatch;
   {
     cpp::lock_guard guard(internal->lock);
-    res = want_pmatch ? regex::match_span(*internal, input, span, match_eflags)
-                      : regex::match(*internal, input, match_eflags);
+    fast_res = want_pmatch ? regex::match_span_fast(*internal, input, span,
+                                                    match_eflags)
+                           : regex::match_fast(*internal, input, match_eflags);
+  }
+  regex::MatchResult res = regex::MatchResult::NoMatch;
+  if (fast_res == regex::FastMatchStatus::FallbackNFA) {
+    res = want_pmatch ? regex::match_span_antimirov(*internal, input, span,
+                                                    match_eflags)
+                      : regex::match_antimirov(*internal, input, match_eflags);
+  } else {
+    res = to_match_result(fast_res);
   }
   switch (res) {
   case regex::MatchResult::Match:
