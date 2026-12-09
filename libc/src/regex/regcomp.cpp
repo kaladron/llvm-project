@@ -45,11 +45,8 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   preg->__internal = nullptr;
   preg->re_nsub = 0;
 
-  // TODO: Enable BRE (!(cflags & REG_EXTENDED)) in a subsequent patch.
   if ((cflags &
        ~(REG_EXTENDED | REG_ICASE | REG_NOSUB | REG_NEWLINE | REG_NOSPEC)) != 0)
-    return REG_BADPAT;
-  if (!(cflags & REG_EXTENDED) && !(cflags & REG_NOSPEC))
     return REG_BADPAT;
 
   auto internal = make_unique<regex::RegexInternal>();
@@ -69,7 +66,7 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   }
 
   size_t re_nsub = 0;
-  ErrorOr<regex::ExprId> root = regex::parse_ere(
+  ErrorOr<regex::ExprId> root = regex::parse_regex(
       pattern_view, cflags, internal->pool, &re_nsub, submatch.get());
   if (!root.has_value())
     return root.error();

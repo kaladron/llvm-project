@@ -23,10 +23,10 @@ add_libc_test(
 
 add_libc_test(
   matcher_test
-  # The long grouped-repeat and RFC grammar cases need more than the default
-  # 3 KiB device stack for recursive parsing.
+  # Iterative alternation spine buffers in the RFC grammar case exceed the
+  # default 3 KiB NVPTX device stack.
   ENV
-    LIBOMPTARGET_STACK_SIZE=65536
+    LIBOMPTARGET_STACK_SIZE=8192
   SUITE
     libc-support-tests
   SRCS

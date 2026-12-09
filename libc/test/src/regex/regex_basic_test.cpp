@@ -299,9 +299,7 @@ TEST(LlvmLibcRegexTest, BracketExpressionsAndRanges) {
 
 TEST(LlvmLibcRegexTest, UnimplementedSyntaxAndFlags) {
   regex_t preg;
-  // Missing REG_EXTENDED (BRE mode) and unsupported cflags return REG_BADPAT.
-  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", 0), REG_BADPAT);
-  LIBC_NAMESPACE::regfree(&preg);
+  // Unsupported cflags return REG_BADPAT.
   EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a",
                                     ~(REG_EXTENDED | REG_ICASE | REG_NOSUB |
                                       REG_NEWLINE | REG_NOSPEC)),

@@ -24,12 +24,20 @@
 namespace LIBC_NAMESPACE_DECL {
 namespace regex {
 
-// Parses an Extended Regular Expression (ERE) into the given ExprPool.
-// Optionally populates out_re_nsub with the count of parenthesized
-// subexpressions and builds out_submatch when non-null.
-ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags, ExprPool &pool,
-                          size_t *out_re_nsub = nullptr,
-                          SubmatchTree *out_submatch = nullptr);
+// Parses a POSIX Basic (BRE) or Extended (ERE) Regular Expression into the
+// given ExprPool according to cflags (REG_EXTENDED, REG_NOSPEC, REG_ICASE,
+// REG_NEWLINE).  Optionally populates out_re_nsub with the count of
+// parenthesised subexpressions and builds out_submatch when non-null.
+ErrorOr<ExprId> parse_regex(cpp::string_view pattern, int cflags,
+                            ExprPool &pool, size_t *out_re_nsub = nullptr,
+                            SubmatchTree *out_submatch = nullptr);
+
+// Compatibility alias for tests calling the ERE entry point directly.
+inline ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags,
+                                 ExprPool &pool, size_t *out_re_nsub = nullptr,
+                                 SubmatchTree *out_submatch = nullptr) {
+  return parse_regex(pattern, cflags, pool, out_re_nsub, out_submatch);
+}
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL
