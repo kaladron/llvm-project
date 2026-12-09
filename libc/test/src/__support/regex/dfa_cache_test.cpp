@@ -49,20 +49,8 @@ bool compile_internal(string_view pat, int cflags, RegexInternal &out) {
   out.root = *r;
   out.reversed_root = *rev;
   out.cflags = cflags;
-  ExprId cur = *r;
-  while (true) {
-    const LIBC_NAMESPACE::regex::Expr e = out.pool.get_base(cur);
-    if (e.kind == LIBC_NAMESPACE::regex::ExprKind::Concat) {
-      cur = e.bin.left;
-      continue;
-    }
-    if (e.kind == LIBC_NAMESPACE::regex::ExprKind::Literal &&
-        e.lit.lo == e.lit.hi) {
-      out.has_prefix_byte = true;
-      out.prefix_byte = e.lit.lo;
-    }
-    break;
-  }
+  out.has_prefix_byte =
+      LIBC_NAMESPACE::regex::extract_prefix_byte(out.pool, *r, out.prefix_byte);
   return true;
 }
 
@@ -323,18 +311,35 @@ TEST(LlvmLibcRegexDfaCacheTest, SimdPrefilterAndInteriorSelfLoopAccel) {
     EXPECT_EQ(ri.prefix_byte, uint8_t('n'));
 
     MatchSpan sp{};
-    // Full-buffer miss.
+    // All-miss input hits warm read-only fast path even before DFACache is
+    // allocated, avoiding RegexWriteGuard serialization and heap allocation.
+    EXPECT_EQ(ri.dfa_cache.get(), nullptr);
+    auto cold_miss =
+        LIBC_NAMESPACE::regex::try_match_warm(ri, string_view(hay, BUF_LEN));
+    ASSERT_TRUE(cold_miss.has_value());
+    EXPECT_EQ(*cold_miss, MatchResult::NoMatch);
+    auto cold_span_miss = LIBC_NAMESPACE::regex::try_match_span_warm(
+        ri, string_view(hay, BUF_LEN), sp);
+    ASSERT_TRUE(cold_span_miss.has_value());
+    EXPECT_EQ(*cold_span_miss, MatchResult::NoMatch);
+    EXPECT_EQ(ri.dfa_cache.get(), nullptr);
+
+    // Full-buffer miss through normal match_span.
     EXPECT_EQ(
         LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
         MatchResult::NoMatch);
 
-    // False-positive 'n' prefixes scattered across buffer still report NoMatch.
+    // False-positive 'n' prefixes scattered across buffer still report NoMatch
+    // and keep SIMD skip active on cold return to start_off.
     hay[17] = 'n';
     hay[4099] = 'n';
     hay[BUF_LEN - 13] = 'n';
     EXPECT_EQ(
         LIBC_NAMESPACE::regex::match_span(ri, string_view(hay, BUF_LEN), sp),
         MatchResult::NoMatch);
+    hay[17] = '.';
+    hay[4099] = '.';
+    hay[BUF_LEN - 13] = '.';
 
     // Place match at end, middle, and start (including unaligned slices).
     static constexpr char NEEDLE[] = "needle_xyz";
@@ -407,6 +412,10 @@ TEST(LlvmLibcRegexDfaCacheTest, SimdPrefilterAndInteriorSelfLoopAccel) {
     EXPECT_EQ(*warm, MatchResult::Match);
     EXPECT_EQ(sp.start, size_t(100));
     EXPECT_EQ(sp.end, BUF_LEN - 6);
+    for (size_t k = 0; k < 4; ++k) {
+      hay[100 + k] = '.';
+      hay[BUF_LEN - 10 + k] = '.';
+    }
   }
 
   // Unanchored single-byte self-loop acceleration (a.*c, a.*a, a.*\n under
@@ -473,5 +482,155 @@ TEST(LlvmLibcRegexDfaCacheTest, SimdPrefilterAndInteriorSelfLoopAccel) {
               MatchResult::Match);
     EXPECT_EQ(sp.start, size_t(2));
     EXPECT_EQ(sp.end, size_t(7));
+  }
+  // Negative SELF_LOOP_ACCEL_BIT checks: REG_ICASE (two exit bytes 'c'/'C')
+  // and anchored suffix a.*c$ across dfa_slice.end.
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a.*c", REG_EXTENDED | REG_ICASE, ri));
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxAbbbCyy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
+    ASSERT_NE(ri.dfa_cache.get(), nullptr);
+    const uint16_t start_t =
+        ri.dfa_cache->lookup(ri.root, DFACache::Mode::UnanchoredFwd);
+    ASSERT_NE(start_t, DFACache::UNCOMPUTED);
+    const uint16_t after_a =
+        ri.dfa_cache->step(start_t & DFACache::OFFSET_MASK, 'a');
+    EXPECT_EQ(static_cast<uint16_t>(after_a & DFACache::SELF_LOOP_ACCEL_BIT),
+              uint16_t(0));
+  }
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("a.*c$", REG_EXTENDED, ri));
+    MatchSpan sp{};
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxabbbcyy", sp),
+              MatchResult::NoMatch);
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxabbbc", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(7));
+  }
+}
+
+TEST(LlvmLibcRegexDfaCacheTest, ByteSetLimitFallbackAndGen1Flush) {
+  using LIBC_NAMESPACE::regex::ByteSet;
+  using LIBC_NAMESPACE::regex::ExprPool;
+  using LIBC_NAMESPACE::regex::reverse_expr;
+
+  auto make_bs3 = [](uint8_t a, uint8_t b, uint8_t c) {
+    ByteSet bs;
+    bs.set(a);
+    bs.set(b);
+    bs.set(c);
+    return bs;
+  };
+
+  // Case 1: Gen-0 fills all 1,024 MAX_BYTE_SETS slots (1,022 chained behind
+  // 'z' plus a([012]|[034])).  Differentiating 'a' attempts to merge [012] and
+  // [034] into a 1,025th ByteSet; handle_pool_error() must fall back to the
+  // lock-free Antimirov NFA instead of returning REG_ESPACE.
+  {
+    RegexInternal ri;
+    auto lit_z = ri.pool.make_lit('z');
+    auto lit_a = ri.pool.make_lit('a');
+    ASSERT_TRUE(lit_z.has_value() && lit_a.has_value());
+    ExprId chain = LIBC_NAMESPACE::regex::EMPTY_STR_ID;
+    for (size_t i = 0; i < ExprPool::MAX_BYTE_SETS - 2; ++i) {
+      auto bsid = ri.pool.make_byte_set(make_bs3(
+          static_cast<uint8_t>(1 + (i % 45)),
+          static_cast<uint8_t>(128 + (i / 45)), static_cast<uint8_t>(250)));
+      ASSERT_TRUE(bsid.has_value());
+      auto c = ri.pool.make_concat(*bsid, chain);
+      ASSERT_TRUE(c.has_value());
+      chain = *c;
+    }
+    auto dead_branch = ri.pool.make_concat(*lit_z, chain);
+    auto b1 = ri.pool.make_byte_set(make_bs3('0', '1', '2'));
+    auto b2 = ri.pool.make_byte_set(make_bs3('0', '3', '4'));
+    ASSERT_TRUE(dead_branch.has_value() && b1.has_value() && b2.has_value());
+    auto ab1 = ri.pool.make_concat(*lit_a, *b1);
+    auto ab2 = ri.pool.make_concat(*lit_a, *b2);
+    ASSERT_TRUE(ab1.has_value() && ab2.has_value());
+    auto live = ri.pool.make_alt(*ab1, *ab2);
+    ASSERT_TRUE(live.has_value());
+    auto root = ri.pool.make_alt(*dead_branch, *live);
+    ASSERT_TRUE(root.has_value());
+
+    EXPECT_EQ(ri.pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
+    ri.pool.grant_reverse_allowance();
+    auto rev = reverse_expr(*root, ri.pool);
+    ASSERT_TRUE(rev.has_value());
+    ASSERT_TRUE(ri.pool.freeze_compile_generation());
+    ri.root = *root;
+    ri.reversed_root = *rev;
+
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxa0yy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(2));
+    EXPECT_EQ(sp.end, size_t(4));
+    EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxaZyy", sp),
+              MatchResult::NoMatch);
+  }
+
+  // Case 2: Gen-0 fills 1,023 ByteSets (1,019 chained behind 'z' plus
+  // a([129]|[349]) | b([569]|[789])).  Stepping across 'a' creates 1 Gen-1
+  // ByteSet (reaching 1,024), 'x' makes it dead, and stepping across 'b'
+  // triggers handle_pool_error() -> flush_runtime_generation() to reclaim the
+  // dead Gen-1 ByteSet and continue matching cleanly.
+  {
+    RegexInternal ri;
+    auto lit_z = ri.pool.make_lit('z');
+    auto lit_a = ri.pool.make_lit('a');
+    auto lit_b = ri.pool.make_lit('b');
+    ASSERT_TRUE(lit_z.has_value() && lit_a.has_value() && lit_b.has_value());
+    ExprId chain = LIBC_NAMESPACE::regex::EMPTY_STR_ID;
+    for (size_t i = 0; i < ExprPool::MAX_BYTE_SETS - 5; ++i) {
+      auto bsid = ri.pool.make_byte_set(make_bs3(
+          static_cast<uint8_t>(1 + (i % 45)),
+          static_cast<uint8_t>(128 + (i / 45)), static_cast<uint8_t>(250)));
+      ASSERT_TRUE(bsid.has_value());
+      auto c = ri.pool.make_concat(*bsid, chain);
+      ASSERT_TRUE(c.has_value());
+      chain = *c;
+    }
+    auto dead_branch = ri.pool.make_concat(*lit_z, chain);
+    auto a1 = ri.pool.make_byte_set(make_bs3('1', '2', '9'));
+    auto a2 = ri.pool.make_byte_set(make_bs3('3', '4', '9'));
+    auto b1 = ri.pool.make_byte_set(make_bs3('5', '6', '9'));
+    auto b2 = ri.pool.make_byte_set(make_bs3('7', '8', '9'));
+    ASSERT_TRUE(dead_branch.has_value() && a1.has_value() && a2.has_value() &&
+                b1.has_value() && b2.has_value());
+    auto ca1 = ri.pool.make_concat(*lit_a, *a1);
+    auto ca2 = ri.pool.make_concat(*lit_a, *a2);
+    auto cb1 = ri.pool.make_concat(*lit_b, *b1);
+    auto cb2 = ri.pool.make_concat(*lit_b, *b2);
+    ASSERT_TRUE(ca1.has_value() && ca2.has_value() && cb1.has_value() &&
+                cb2.has_value());
+    auto aa = ri.pool.make_alt(*ca1, *ca2);
+    auto bb = ri.pool.make_alt(*cb1, *cb2);
+    ASSERT_TRUE(aa.has_value() && bb.has_value());
+    auto live = ri.pool.make_alt(*aa, *bb);
+    ASSERT_TRUE(live.has_value());
+    auto root = ri.pool.make_alt(*dead_branch, *live);
+    ASSERT_TRUE(root.has_value());
+
+    EXPECT_EQ(ri.pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS - 1);
+    ri.pool.grant_reverse_allowance();
+    auto rev = reverse_expr(*root, ri.pool);
+    ASSERT_TRUE(rev.has_value());
+    ASSERT_TRUE(ri.pool.freeze_compile_generation());
+    ri.root = *root;
+    ri.reversed_root = *rev;
+
+    MatchSpan sp{};
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxaxb8yy", sp),
+              MatchResult::Match);
+    EXPECT_EQ(sp.start, size_t(4));
+    EXPECT_EQ(sp.end, size_t(6));
+    EXPECT_EQ(ri.pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
   }
 }

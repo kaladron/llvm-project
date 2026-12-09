@@ -37,7 +37,7 @@ namespace {
 // Cap raw pattern length to reject untrusted megabyte patterns that allocate
 // few AST nodes (such as repeated bracket elements or redundant branches)
 // before allocating RegexInternal or running an unbounded strlen.
-static constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
+constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
 
 // Scans pattern for an unescaped backslash followed by '1'-'9' outside bracket
 // expressions, avoiding unnecessary SubmatchTree allocation for REG_NOSUB
@@ -140,21 +140,8 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   internal->root = *root;
   internal->cflags = cflags;
   // Extract a required leading single-byte literal for SIMD skip-ahead.
-  {
-    regex::ExprId cur = *root;
-    while (true) {
-      const regex::Expr e = internal->pool.get_base(cur);
-      if (e.kind == regex::ExprKind::Concat) {
-        cur = e.bin.left;
-        continue;
-      }
-      if (e.kind == regex::ExprKind::Literal && e.lit.lo == e.lit.hi) {
-        internal->has_prefix_byte = true;
-        internal->prefix_byte = e.lit.lo;
-      }
-      break;
-    }
-  }
+  internal->has_prefix_byte =
+      regex::extract_prefix_byte(internal->pool, *root, internal->prefix_byte);
   preg->__internal = internal.release();
   preg->re_nsub = re_nsub;
   return 0;

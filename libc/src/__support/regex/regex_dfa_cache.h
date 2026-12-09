@@ -22,8 +22,8 @@
 #include "src/__support/CPP/unique_ptr.h"
 #include "src/__support/checked_ptr.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
-#include "src/__support/macros/optimization.h"
 #include "src/__support/math_extras.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_expr_pool.h"
@@ -259,8 +259,8 @@ public:
     ++gen;
   }
 
-  /// Looks up a cached state by (expr, mode), returning its tagged premultiplied
-  /// offset or UNCOMPUTED (0) on miss.
+  /// Looks up a cached state by (expr, mode), returning its tagged
+  /// premultiplied offset or UNCOMPUTED (0) on miss.
   uint16_t lookup(ExprId expr, Mode mode) const {
     LIBC_ASSERT(initialized);
     const uint16_t mask = static_cast<uint16_t>(ht_cap - 1);

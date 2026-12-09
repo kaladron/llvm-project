@@ -107,14 +107,22 @@ add_header_library(
     libc.src.__support.CPP.new
     libc.src.__support.CPP.unique_ptr
     libc.src.__support.libc_assert
+    libc.src.__support.macros.attributes
     libc.src.__support.macros.config
-    libc.src.__support.macros.optimization
     libc.src.__support.math_extras
 )
 
-set(regex_lock_dep libc.src.__support.threads.spin_lock)
-if(TARGET libc.src.__support.threads.raw_rwlock)
-  set(regex_lock_dep libc.src.__support.threads.raw_rwlock)
+set(regex_lock_dep "")
+if(NOT LIBC_CONF_THREAD_MODE STREQUAL LIBC_THREAD_MODE_SINGLE)
+  if(TARGET libc.src.__support.threads.raw_rwlock AND
+     LIBC_CONF_THREAD_MODE STREQUAL LIBC_THREAD_MODE_PLATFORM)
+    set(regex_lock_dep
+      libc.src.__support.threads.raw_rwlock
+      libc.src.__support.threads.sleep
+    )
+  else()
+    set(regex_lock_dep libc.src.__support.threads.spin_lock)
+  endif()
 endif()
 
 add_header_library(

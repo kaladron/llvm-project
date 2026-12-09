@@ -29,6 +29,7 @@
      LIBC_THREAD_MODE == LIBC_THREAD_MODE_PLATFORM)
 #define LIBC_REGEX_LOCK_MODE_RAW_RWLOCK 1
 #include "src/__support/threads/raw_rwlock.h"
+#include "src/__support/threads/sleep.h"
 #else
 #include "src/__support/threads/spin_lock.h"
 #endif
@@ -68,6 +69,9 @@ public:
   LIBC_INLINE void unlock() { spin.unlock(); }
 #endif
 };
+
+#undef LIBC_REGEX_LOCK_MODE_NOOP
+#undef LIBC_REGEX_LOCK_MODE_RAW_RWLOCK
 
 /// Scoped shared read lock guard for warm DFACache lookups.
 class RegexReadGuard {
@@ -121,6 +125,26 @@ struct RegexInternal {
   /// first regexec so regcomp heap footprint stays compact).
   cpp::unique_ptr<DFACache> dfa_cache;
 };
+
+/// Extracts a required leading single-byte literal from an immutable Gen-0 AST
+/// by walking left Concat spines.  Rejects case-folded pairs (lo != hi) and
+/// nullable/anchored prefixes.
+LIBC_INLINE bool extract_prefix_byte(const ExprPool &pool, ExprId root,
+                                     uint8_t &out_byte) {
+  ExprId cur = root;
+  while (true) {
+    const Expr e = pool.get_base(cur);
+    if (e.kind == ExprKind::Concat) {
+      cur = e.bin.left;
+      continue;
+    }
+    if (e.kind == ExprKind::Literal && e.lit.lo == e.lit.hi) {
+      out_byte = e.lit.lo;
+      return true;
+    }
+    return false;
+  }
+}
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

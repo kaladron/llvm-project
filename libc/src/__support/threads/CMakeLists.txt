@@ -104,6 +104,7 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
       .raw_mutex
       libc.src.__support.common
       libc.src.__support.CPP.limits
+      libc.src.__support.CPP.type_traits
   )
 
   add_header_library(

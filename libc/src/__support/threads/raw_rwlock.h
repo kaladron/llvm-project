@@ -405,8 +405,12 @@ private:
       if (!old.can_acquire<role>(get_preference())) {
         ErrorOr<int> wait_result =
             queue.wait<role>(serial_number, timeout, is_pshared);
-        timeout_flag =
-            (!wait_result.has_value() && wait_result.error() == ETIMEDOUT);
+        if constexpr (!cpp::is_same_v<TimeoutT, cpp::nullopt_t>) {
+          timeout_flag =
+              (!wait_result.has_value() && wait_result.error() == ETIMEDOUT);
+        } else {
+          (void)wait_result;
+        }
       }
 
       // Phase 7: unregister ourselves as a pending reader/writer.
@@ -430,14 +434,20 @@ private:
       }
 
       // Phase 8: exit the loop if timeout is reached.
-      if (timeout_flag) {
-        // A timed out (but not unregistered) thread can still be the target of
-        // a wakeup signal. If this happens, we must wake up the next thread to
-        // avoid a deadlock. This is only a problem for writers because readers
-        // are woken up all at once and we prefer waking up writers first.
-        if (writer_serial_changed)
-          notify_pending_threads();
-        return LockResult::TimedOut;
+      if constexpr (!cpp::is_same_v<TimeoutT, cpp::nullopt_t>) {
+        if (timeout_flag) {
+          // A timed out (but not unregistered) thread can still be the target
+          // of a wakeup signal. If this happens, we must wake up the next
+          // thread to avoid a deadlock. This is only a problem for writers
+          // because readers are woken up all at once and we prefer waking up
+          // writers first.
+          if (writer_serial_changed)
+            notify_pending_threads();
+          return LockResult::TimedOut;
+        }
+      } else {
+        (void)timeout_flag;
+        (void)writer_serial_changed;
       }
 
       // Phase 9: reload the state and retry the acquisition.

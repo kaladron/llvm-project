@@ -506,26 +506,34 @@ LIBC_NOINLINE FastMatchStatus handle_pool_error(MatchCtx &mc,
   if (!mc.pool.is_frozen())
     return FastMatchStatus::OutOfMemory;
   const bool hit_node_limit = mc.pool.size() >= mc.pool.max_nodes();
-  if (!hit_node_limit || mc.pool.base_size() >= mc.pool.max_nodes()) {
+  const bool hit_bs_limit = mc.pool.num_byte_sets() >= ExprPool::MAX_BYTE_SETS;
+  if ((!hit_node_limit && !hit_bs_limit) ||
+      mc.pool.base_size() >= mc.pool.max_nodes()) {
     mc.pool.reset_to_base_generation();
     if (mc.dfa_cache)
       mc.dfa_cache->flush();
     return FastMatchStatus::OutOfMemory;
   }
-  if (mc.flushes >= MAX_GENERATION_FLUSHES) {
+  if (mc.flushes >= MAX_GENERATION_FLUSHES ||
+      (hit_bs_limit &&
+       mc.pool.base_byte_set_size() >= ExprPool::MAX_BYTE_SETS)) {
     mc.pool.reset_to_base_generation();
     if (mc.dfa_cache)
       mc.dfa_cache->flush();
     return FastMatchStatus::FallbackNFA;
   }
-  const size_t before = mc.pool.size();
+  const size_t before_nodes = mc.pool.size();
+  const size_t before_bs = mc.pool.num_byte_sets();
   ExprId roots[1] = {live_root};
   mc.pool.flush_runtime_generation(roots);
   if (mc.dfa_cache)
     mc.dfa_cache->flush();
   live_root = roots[0];
   ++mc.flushes;
-  if (mc.pool.size() >= before) {
+  const bool freed_needed =
+      (!hit_node_limit || mc.pool.size() < before_nodes) &&
+      (!hit_bs_limit || mc.pool.num_byte_sets() < before_bs);
+  if (!freed_needed) {
     mc.pool.reset_to_base_generation();
     if (mc.dfa_cache)
       mc.dfa_cache->flush();
@@ -809,11 +817,23 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
                              DFACache::Mode::UnanchoredFwd, pattern);
       if (cur_tagged != DFACache::UNCOMPUTED) {
         uint16_t cur_off = cur_tagged & DFACache::OFFSET_MASK;
+        uint32_t start_gen = mc.dfa_cache->generation();
+        uint16_t start_off =
+            (state == pattern) ? cur_off
+                               : (mc.dfa_cache->lookup(
+                                      pattern, DFACache::Mode::UnanchoredFwd) &
+                                  DFACache::OFFSET_MASK);
         if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
           pos = skip_to_byte(mc.input, pos, dfa_slice.end,
                              mc.dfa_cache->accel_exit_byte_at(cur_off));
         bool state_in_cache = true;
         while (pos < dfa_slice.end) {
+          if (mc.has_prefix_byte && start_off != DFACache::UNCOMPUTED &&
+              cur_off == start_off && mc.dfa_cache->generation() == start_gen) {
+            pos = skip_to_byte(mc.input, pos, dfa_slice.end, mc.prefix_byte);
+            if (pos >= dfa_slice.end)
+              break;
+          }
           const uint8_t c = static_cast<uint8_t>(mc.input[pos]);
           const uint16_t cell = mc.dfa_cache->step(cur_off, c);
           if (LIBC_LIKELY(cell != DFACache::UNCOMPUTED &&
@@ -915,6 +935,14 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
             break;
           }
           cur_off = cur_tagged & DFACache::OFFSET_MASK;
+          if (mc.has_prefix_byte && mc.dfa_cache->generation() != start_gen) {
+            start_gen = mc.dfa_cache->generation();
+            start_off = (state == pattern)
+                            ? cur_off
+                            : (mc.dfa_cache->lookup(
+                                   pattern, DFACache::Mode::UnanchoredFwd) &
+                               DFACache::OFFSET_MASK);
+          }
           if ((cur_tagged & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
             pos = skip_to_byte(mc.input, pos, dfa_slice.end,
                                mc.dfa_cache->accel_exit_byte_at(cur_off));
@@ -2307,11 +2335,15 @@ ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
 
 cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
                                           cpp::string_view input, int) {
+  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+  if (internal.has_prefix_byte &&
+      skip_to_byte(input, 0, input.size(), internal.prefix_byte) >=
+          input.size())
+    return MatchResult::NoMatch;
   if (!internal.dfa_cache || !internal.dfa_cache->is_initialized() ||
       internal.dfa_cache->anchor_mask() != 0)
     return cpp::nullopt;
-  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
-    return MatchResult::NoMatch;
   if (internal.pool.get_base(internal.root).nullable_mask != NULLABLE_NEVER)
     return MatchResult::Match;
 
@@ -2352,11 +2384,15 @@ cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
 cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
                                                cpp::string_view input,
                                                MatchSpan &span, int) {
+  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
+    return MatchResult::NoMatch;
+  if (internal.has_prefix_byte &&
+      skip_to_byte(input, 0, input.size(), internal.prefix_byte) >=
+          input.size())
+    return MatchResult::NoMatch;
   if (!internal.dfa_cache || !internal.dfa_cache->is_initialized() ||
       internal.dfa_cache->anchor_mask() != 0)
     return cpp::nullopt;
-  if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
-    return MatchResult::NoMatch;
 
   const DFACache &cache = *internal.dfa_cache;
   size_t first_end = 0;
@@ -2416,25 +2452,29 @@ cpp::optional<MatchResult> try_match_span_warm(const RegexInternal &internal,
   if (first_end > 0) {
     size_t horizon = first_end;
     if (!active_dead) {
-      uint16_t cur_off = active_off;
-      for (size_t pos = first_end; pos < input.size();) {
-        const uint16_t cell =
-            cache.step(cur_off, static_cast<uint8_t>(input[pos]));
-        if (cell == DFACache::UNCOMPUTED)
-          return cpp::nullopt;
-        if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+      if (cache.is_universal_star_at(active_off)) {
+        horizon = input.size();
+      } else {
+        uint16_t cur_off = active_off;
+        for (size_t pos = first_end; pos < input.size();) {
+          const uint16_t cell =
+              cache.step(cur_off, static_cast<uint8_t>(input[pos]));
+          if (cell == DFACache::UNCOMPUTED)
+            return cpp::nullopt;
+          if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0) {
+            cur_off = cell & DFACache::OFFSET_MASK;
+            ++pos;
+            pos = skip_to_byte(input, pos, input.size(),
+                               cache.accel_exit_byte_at(cur_off));
+            continue;
+          }
+          if ((cell & DFACache::MATCH_BIT) != 0)
+            horizon = pos + 1;
+          if ((cell & DFACache::DEAD_BIT) != 0)
+            break;
           cur_off = cell & DFACache::OFFSET_MASK;
           ++pos;
-          pos = skip_to_byte(input, pos, input.size(),
-                             cache.accel_exit_byte_at(cur_off));
-          continue;
         }
-        if ((cell & DFACache::MATCH_BIT) != 0)
-          horizon = pos + 1;
-        if ((cell & DFACache::DEAD_BIT) != 0)
-          break;
-        cur_off = cell & DFACache::OFFSET_MASK;
-        ++pos;
       }
     }
 

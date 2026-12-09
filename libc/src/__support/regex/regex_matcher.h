@@ -97,7 +97,7 @@ LIBC_INLINE MatchResult match_antimirov(const RegexInternal &internal,
 MatchResult match(ExprPool &pool, const ExprId pattern, cpp::string_view input,
                   int cflags = 0, int eflags = 0);
 
-/// Evaluates a compiled RegexInternal against input.
+/// Evaluates a compiled RegexInternal against input under caller lock.
 MatchResult match(RegexInternal &internal, cpp::string_view input,
                   int eflags = 0);
 
@@ -140,7 +140,7 @@ MatchResult match_span(ExprPool &pool, const ExprId pattern,
                        MatchSpan &span, int cflags = 0, int eflags = 0);
 
 /// Finds the POSIX leftmost-longest whole-match byte span for a compiled
-/// RegexInternal (must have been compiled without REG_NOSUB).
+/// RegexInternal under caller lock (must have been compiled without REG_NOSUB).
 MatchResult match_span(RegexInternal &internal, cpp::string_view input,
                        MatchSpan &span, int eflags = 0);
 

@@ -313,3 +313,7 @@ if(LIBC_TYPES_HAS_FLOAT16)
   )
   llvm_update_compile_flags(libc.benchmarks.rsqrtf16.opt_host)
 endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/regex/CMakeLists.txt")
+  add_subdirectory(regex)
+endif()
