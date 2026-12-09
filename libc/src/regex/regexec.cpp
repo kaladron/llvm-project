@@ -34,13 +34,30 @@ LLVM_LIBC_FUNCTION(int, regexec,
   LIBC_CRASH_ON_NULLPTR(preg);
   LIBC_CRASH_ON_NULLPTR(string);
 
-  if ((eflags & ~(REG_NOTBOL | REG_NOTEOL)) != 0)
+  if ((eflags & ~(REG_NOTBOL | REG_NOTEOL | REG_STARTEND)) != 0)
     return REG_BADPAT;
 
   // Guard against a null internal pointer (e.g. called after regfree).
   auto *internal = static_cast<regex::RegexInternal *>(preg->__internal);
   if (!internal)
     return REG_NOMATCH;
+
+  const bool use_startend = (eflags & REG_STARTEND) != 0;
+  regoff_t base_offset = 0;
+  cpp::string_view input;
+  if (use_startend) {
+    // BSD REG_STARTEND reads input bounds [rm_so, rm_eo) from pmatch[0]
+    // without NUL-scanning string, even when nmatch == 0 or REG_NOSUB is set.
+    if (pmatch == nullptr || pmatch[0].rm_so < 0 ||
+        pmatch[0].rm_eo < pmatch[0].rm_so)
+      return REG_INVARG;
+    base_offset = pmatch[0].rm_so;
+    input =
+        cpp::string_view(string + base_offset,
+                         static_cast<size_t>(pmatch[0].rm_eo - base_offset));
+  } else {
+    input = cpp::string_view(string);
+  }
 
   const bool want_pmatch = nmatch > 0 && !(internal->cflags & REG_NOSUB);
   if (want_pmatch)
@@ -57,13 +74,13 @@ LLVM_LIBC_FUNCTION(int, regexec,
   // const regex_t*.  Compute string length outside the lock, serialise access
   // to internal->pool during lazy derivative evaluation, then release the lock
   // before writing caller-owned pmatch.
-  const cpp::string_view input(string);
+  const int match_eflags = eflags & ~REG_STARTEND;
   regex::MatchSpan span{};
   regex::MatchResult res = regex::MatchResult::NoMatch;
   {
     cpp::lock_guard guard(internal->lock);
-    res = need_span ? regex::match_span(*internal, input, span, eflags)
-                    : regex::match(*internal, input, eflags);
+    res = need_span ? regex::match_span(*internal, input, span, match_eflags)
+                    : regex::match(*internal, input, match_eflags);
   }
   switch (res) {
   case regex::MatchResult::Match:
@@ -76,10 +93,11 @@ LLVM_LIBC_FUNCTION(int, regexec,
       if (unsupported_subgroups)
         return REG_BADPAT;
       LIBC_ASSERT(span.start <= span.end &&
-                  span.end <= static_cast<size_t>(
-                                  cpp::numeric_limits<regoff_t>::max()));
-      pmatch[0].rm_so = static_cast<regoff_t>(span.start);
-      pmatch[0].rm_eo = static_cast<regoff_t>(span.end);
+                  span.end <=
+                      static_cast<size_t>(cpp::numeric_limits<regoff_t>::max() -
+                                          base_offset));
+      pmatch[0].rm_so = base_offset + static_cast<regoff_t>(span.start);
+      pmatch[0].rm_eo = base_offset + static_cast<regoff_t>(span.end);
     }
     return 0;
   case regex::MatchResult::NoMatch:

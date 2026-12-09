@@ -111,7 +111,6 @@ ErrorOr<ExprId> parse_bracket_expr(cpp::string_view &rem, int cflags,
       rem.remove_prefix(1);
       if (negate) {
         bs.flip();
-        bs.reset(0);
         if (cflags & REG_NEWLINE)
           bs.reset('\n');
       }
@@ -277,7 +276,6 @@ ErrorOr<ExprId> parse_quantified_atom(cpp::string_view &rem, int cflags,
                    : (c == 'S') ? SPACE_CLASS_SET
                                 : WORD_CLASS_SET;
       bs.flip();
-      bs.reset(0);
       if (cflags & REG_NEWLINE)
         bs.reset('\n');
       atom = pool.make_byte_set(bs);

@@ -26,6 +26,10 @@ TEST(LlvmLibcRegexTest, RegerrorBasicCodes) {
             size_t(14));
   EXPECT_STREQ(buf, "Out of memory");
 
+  EXPECT_EQ(LIBC_NAMESPACE::regerror(REG_INVARG, nullptr, buf, sizeof(buf)),
+            size_t(17));
+  EXPECT_STREQ(buf, "Invalid argument");
+
   EXPECT_EQ(LIBC_NAMESPACE::regerror(-1, nullptr, buf, sizeof(buf)),
             size_t(14));
   EXPECT_STREQ(buf, "Unknown error");

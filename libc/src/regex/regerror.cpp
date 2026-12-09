@@ -57,6 +57,8 @@ LLVM_LIBC_FUNCTION(size_t, regerror,
       return "Out of memory";
     case REG_BADRPT:
       return "Invalid preceding expression";
+    case REG_INVARG:
+      return "Invalid argument";
     default:
       return "Unknown error";
     }

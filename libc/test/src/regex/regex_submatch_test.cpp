@@ -224,6 +224,115 @@ TEST(LlvmLibcRegexSubmatchTest, LongInputSpans) {
   expect_span("a|b.*", buf, 0, 1);
 }
 
+TEST(LlvmLibcRegexSubmatchTest, StartEndSlicesAndEmbeddedNul) {
+  // Off-by-one slice boundaries and base_offset reporting.
+  {
+    regex_t foo{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&foo, "foo", REG_EXTENDED), 0);
+    scope_exit free_foo([&foo] { LIBC_NAMESPACE::regfree(&foo); });
+
+    regmatch_t pm[1] = {{1, 7}};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo bar", 1, pm, REG_STARTEND),
+              REG_NOMATCH);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(1));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
+
+    pm[0] = {0, 2};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo bar", 1, pm, REG_STARTEND),
+              REG_NOMATCH);
+
+    pm[0] = {0, 3};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo bar", 1, pm, REG_STARTEND), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(3));
+
+    // nmatch == 0 reads pmatch[0] bounds without modifying pmatch[0].
+    pm[0] = {0, 7};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo bar", 0, pm, REG_STARTEND), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
+
+    // Invalid REG_STARTEND arguments return REG_INVARG.
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo", 1, nullptr, REG_STARTEND),
+              REG_INVARG);
+    pm[0] = {-1, 3};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo", 1, pm, REG_STARTEND),
+              REG_INVARG);
+    pm[0] = {3, 2};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&foo, "foo", 1, pm, REG_STARTEND),
+              REG_INVARG);
+  }
+
+  // Non-zero base_offset, empty slices, REG_NOSUB read-only pmatch, and
+  // slice-local anchors.
+  {
+    regex_t bar{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&bar, "^bar$", REG_EXTENDED), 0);
+    scope_exit free_bar([&bar] { LIBC_NAMESPACE::regfree(&bar); });
+    regmatch_t pm[1] = {{4, 7}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&bar, "foo bar baz", 1, pm, REG_STARTEND),
+              0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(4));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
+
+    pm[0] = {4, 7};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&bar, "foo bar baz", 1, pm,
+                                      REG_STARTEND | REG_NOTBOL),
+              REG_NOMATCH);
+
+    regex_t nosub{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&nosub, "bar", REG_EXTENDED | REG_NOSUB),
+              0);
+    scope_exit free_nosub([&nosub] { LIBC_NAMESPACE::regfree(&nosub); });
+    pm[0] = {0, 11};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regexec(&nosub, "foo bar baz", 1, pm, REG_STARTEND), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(11));
+
+    regex_t empty_re{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&empty_re, "", REG_EXTENDED), 0);
+    scope_exit free_empty([&empty_re] { LIBC_NAMESPACE::regfree(&empty_re); });
+    pm[0] = {3, 3};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&empty_re, "abcdef", 1, pm, REG_STARTEND),
+              0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(3));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(3));
+  }
+
+  // Embedded NUL bytes match uniformly across '.', '[^x]', '\D', '\S', '\W'
+  // under REG_STARTEND, while near-misses and '\d' reject them.
+  const char nul_mid[] = {'a', '\0', 'c'};
+  const char nul_two[] = {'a', '\0', '\0', 'c'};
+  const char no_nul[] = {'a', 'c'};
+  const char *const nul_pats[] = {"a.c", "a[^x]c", R"(a\Dc)", R"(a\Sc)",
+                                  R"(a\Wc)"};
+  for (const char *pat : nul_pats) {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), 0);
+    scope_exit free_p([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+
+    regmatch_t pm[1] = {{0, 3}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, nul_mid, 1, pm, REG_STARTEND), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(3));
+
+    pm[0] = {0, 4};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, nul_two, 1, pm, REG_STARTEND),
+              REG_NOMATCH);
+    pm[0] = {0, 2};
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, no_nul, 1, pm, REG_STARTEND),
+              REG_NOMATCH);
+  }
+
+  regex_t digit_re{};
+  ASSERT_EQ(LIBC_NAMESPACE::regcomp(&digit_re, R"(a\dc)", REG_EXTENDED), 0);
+  scope_exit free_digit([&digit_re] { LIBC_NAMESPACE::regfree(&digit_re); });
+  regmatch_t pm[1] = {{0, 3}};
+  EXPECT_EQ(LIBC_NAMESPACE::regexec(&digit_re, nul_mid, 1, pm, REG_STARTEND),
+            REG_NOMATCH);
+}
+
 #if defined(LIBC_ADD_NULL_CHECKS)
 TEST(LlvmLibcRegexSubmatchTest, PmatchNullPointerCrash) {
   regex_t preg{};

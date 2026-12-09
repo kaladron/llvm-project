@@ -321,7 +321,7 @@ TEST(LlvmLibcRegexTest, UnimplementedSyntaxAndFlags) {
   ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a", REG_EXTENDED), 0);
   scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
   EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 0, nullptr,
-                                    ~(REG_NOTBOL | REG_NOTEOL)),
+                                    ~(REG_NOTBOL | REG_NOTEOL | REG_STARTEND)),
             REG_BADPAT);
 }
 

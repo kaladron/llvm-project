@@ -23,6 +23,7 @@
 // regexec eflags
 #define REG_NOTBOL 1
 #define REG_NOTEOL 2
+#define REG_STARTEND 4
 
 // Error codes
 #define REG_NOMATCH 1
@@ -38,5 +39,6 @@
 #define REG_ERANGE 11
 #define REG_ESPACE 12
 #define REG_BADRPT 13
+#define REG_INVARG 14
 
 #endif // LLVM_LIBC_MACROS_REGEX_MACROS_H

@@ -14,6 +14,8 @@ macros:
     macro_header: regex-macros.h
   - macro_name: REG_NOTEOL
     macro_header: regex-macros.h
+  - macro_name: REG_STARTEND
+    macro_header: regex-macros.h
   - macro_name: REG_NOMATCH
     macro_header: regex-macros.h
   - macro_name: REG_BADPAT
@@ -39,6 +41,8 @@ macros:
   - macro_name: REG_ESPACE
     macro_header: regex-macros.h
   - macro_name: REG_BADRPT
+    macro_header: regex-macros.h
+  - macro_name: REG_INVARG
     macro_header: regex-macros.h
 types:
   - type_name: regex_t
