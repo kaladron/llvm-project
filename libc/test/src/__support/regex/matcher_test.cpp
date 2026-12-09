@@ -319,12 +319,18 @@ TEST(LlvmLibcRegexMatcherTest, ParseEreEscapesAndErrors) {
     EXPECT_EQ(err.error(), REG_ECTYPE);
   }
 
+  const string_view bad_subrefs[] = {R"(\1)", R"(\2)", R"(\3)",
+                                     R"(\4)", R"(\5)", R"(\6)",
+                                     R"(\7)", R"(\8)", R"(\9)"};
+  for (string_view bad : bad_subrefs) {
+    ErrorOr<ExprId> err = parse_ere(bad, REG_EXTENDED, pool);
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error(), REG_ESUBREG);
+  }
+
   const string_view bad_patterns[] = {
       // Unimplemented word boundaries.
       "[[:<:]]", "[[:>:]]",
-      // Unimplemented backreferences.
-      R"(\1)", R"(\2)", R"(\3)", R"(\4)", R"(\5)", R"(\6)", R"(\7)", R"(\8)",
-      R"(\9)",
       // Unimplemented boundary assertions.
       R"(\b)", R"(\B)", R"(\<)", R"(\>)", R"(\A)", R"(\Z)", R"(\z)", R"(\`)",
       R"(\')"};

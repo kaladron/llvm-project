@@ -44,6 +44,7 @@ enum class SubmatchKind : uint8_t {
   Literal,
   ByteSet,
   Anchor,
+  BackRef,
   Concat,
   Alt,
   Repeat,
@@ -53,6 +54,7 @@ enum class SubmatchKind : uint8_t {
 /// A 16-byte node in the immutable Gen-0 submatch parse tree.
 struct SubmatchNode {
   static constexpr uint8_t FLAG_CAN_MATCH_EMPTY = 1u << 0;
+  static constexpr uint8_t FLAG_HAS_BACKREF = 1u << 1;
 
   SubmatchKind kind = SubmatchKind::EmptyStr;
   uint8_t flags = 0;
@@ -61,13 +63,17 @@ struct SubmatchNode {
   /// none), allowing O(k) range resets on skipped branches and loop re-entry.
   uint16_t group_first = 0;
   uint16_t group_last = 0;
-  /// Primary payload: left / body / byte_set_id / (lo | hi<<8) / anchor_mask.
+  /// Primary payload: left / body / byte_set_id / (lo | hi<<8) / anchor_mask /
+  /// backref group_id.
   uint32_t a = 0;
   /// Secondary payload: right / (min | max<<16) / 1-based group_id.
   uint32_t b = 0;
 
   constexpr bool can_match_empty() const {
     return (flags & FLAG_CAN_MATCH_EMPTY) != 0;
+  }
+  constexpr bool has_backrefs() const {
+    return (flags & FLAG_HAS_BACKREF) != 0;
   }
   constexpr bool has_groups() const { return group_first != 0; }
   constexpr uint8_t lit_lo() const { return static_cast<uint8_t>(a & 0xFFu); }
@@ -84,8 +90,9 @@ struct SubmatchNode {
 static_assert(sizeof(SubmatchNode) == 16, "SubmatchNode must remain 16 bytes");
 
 /// Immutable parse tree preserving group boundaries, left-associative
-/// concatenation, and repetition bounds for span-restricted submatch capture.
-/// Built only when REG_NOSUB is not set and discarded if re_nsub == 0.
+/// concatenation, repetition bounds, and backreferences.  Built when subgroup
+/// capture may be requested or when a pattern contains live backreferences
+/// (even under REG_NOSUB).
 class SubmatchTree {
   cpp::unique_ptr<SubmatchNode[]> nodes;
   size_t node_count = 0;
@@ -115,6 +122,9 @@ public:
   size_t size() const { return node_count; }
   size_t num_groups() const { return nsub; }
   SubmatchId root() const { return root_id; }
+  bool has_backrefs() const {
+    return root_id != INVALID_SUBMATCH_ID && get(root_id).has_backrefs();
+  }
   void set_root(SubmatchId id, size_t total_groups) {
     root_id = id;
     nsub = total_groups;
@@ -132,6 +142,7 @@ public:
 
   ErrorOr<SubmatchId> make_empty_str();
   ErrorOr<SubmatchId> make_leaf_from_expr(ExprId id, const ExprPool &pool);
+  ErrorOr<SubmatchId> make_backref(uint16_t group_id);
   ErrorOr<SubmatchId> make_concat(SubmatchId left, SubmatchId right);
   ErrorOr<SubmatchId> make_alt(SubmatchId left, SubmatchId right);
   ErrorOr<SubmatchId> make_repeat(SubmatchId body, uint16_t min, uint16_t max);

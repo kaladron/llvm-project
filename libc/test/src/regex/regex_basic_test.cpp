@@ -306,9 +306,8 @@ TEST(LlvmLibcRegexTest, UnimplementedSyntaxAndFlags) {
             REG_BADPAT);
   LIBC_NAMESPACE::regfree(&preg);
 
-  // Unimplemented ERE backreferences and word-boundary extensions return
-  // REG_BADPAT.
-  const char *const bad_patterns[] = {R"(\1)", R"(\b)", "[[:<:]]", "[[:>:]]"};
+  // Unimplemented word-boundary extensions return REG_BADPAT.
+  const char *const bad_patterns[] = {R"(\b)", "[[:<:]]", "[[:>:]]"};
   for (const char *pat : bad_patterns) {
     EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), REG_BADPAT);
     LIBC_NAMESPACE::regfree(&preg);

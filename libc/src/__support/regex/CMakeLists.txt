@@ -59,6 +59,37 @@ add_object_library(
     20
 )
 
+add_object_library(
+  regex_backtrack
+  SRCS
+    regex_backtrack.cpp
+  HDRS
+    regex_backtrack.h
+  DEPENDS
+    .regex_expr_pool
+    .regex_submatch
+    libc.hdr.regex_macros
+    libc.hdr.stdint_proxy
+    libc.hdr.types.regmatch_t
+    libc.hdr.types.regoff_t
+    libc.hdr.types.size_t
+    libc.src.__support.checked_ptr
+    libc.src.__support.CPP.algorithm
+    libc.src.__support.CPP.bit
+    libc.src.__support.CPP.limits
+    libc.src.__support.CPP.new
+    libc.src.__support.CPP.span
+    libc.src.__support.CPP.string_view
+    libc.src.__support.CPP.unique_ptr
+    libc.src.__support.CPP.utility
+    libc.src.__support.ctype_utils
+    libc.src.__support.libc_assert
+    libc.src.__support.macros.config
+    libc.src.__support.math_extras
+  CXX_STANDARD
+    20
+)
+
 add_header_library(
   regex_internal
   HDRS

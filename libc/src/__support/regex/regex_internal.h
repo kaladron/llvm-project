@@ -38,8 +38,9 @@ struct RegexInternal {
   /// Spinlock serialising lazy derivative interning across concurrent regexec
   /// calls sharing the same const regex_t*.
   SpinLock lock{};
-  /// Immutable parse tree for span-restricted subgroup capture (null when
-  /// REG_NOSUB is set or re_nsub == 0).
+  /// Immutable parse tree for span-restricted subgroup capture and
+  /// backreference matching (null when REG_NOSUB is set with no live
+  /// backreferences, or when re_nsub == 0).
   cpp::unique_ptr<SubmatchTree> submatch;
 };
 

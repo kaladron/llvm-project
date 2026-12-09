@@ -204,6 +204,7 @@ MatchResult extract_fixed_submatches(const SubmatchTree &tree, MatchSpan span,
     case SubmatchKind::Literal:
     case SubmatchKind::ByteSet:
     case SubmatchKind::Anchor:
+    case SubmatchKind::BackRef:
     case SubmatchKind::Alt:
       // Fixed-length Alt nodes never enclose groups.
       LIBC_ASSERT(false);
@@ -298,6 +299,7 @@ bool assign_preorder_ranks(const SubmatchTree &tree,
     case SubmatchKind::Literal:
     case SubmatchKind::ByteSet:
     case SubmatchKind::Anchor:
+    case SubmatchKind::BackRef:
       break;
     }
   }
@@ -439,6 +441,10 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
       task.entry_patch.apply(nfa, sid);
       break;
     }
+    case SubmatchKind::BackRef:
+      // Backreference patterns execute through match_backtrack, not the NFA.
+      LIBC_ASSERT(false);
+      return false;
     case SubmatchKind::Group: {
       const uint16_t gid = static_cast<uint16_t>(node.b);
       uint32_t close_s = INVALID_STATE;
@@ -1598,6 +1604,15 @@ ErrorOr<SubmatchId> SubmatchTree::make_leaf_from_expr(ExprId id,
   return add_node(n);
 }
 
+ErrorOr<SubmatchId> SubmatchTree::make_backref(uint16_t group_id) {
+  SubmatchNode n{};
+  n.kind = SubmatchKind::BackRef;
+  n.flags = SubmatchNode::FLAG_CAN_MATCH_EMPTY | SubmatchNode::FLAG_HAS_BACKREF;
+  n.fixed_len = VARIABLE_LEN;
+  n.a = group_id;
+  return add_node(n);
+}
+
 ErrorOr<SubmatchId> SubmatchTree::make_concat(SubmatchId left,
                                               SubmatchId right) {
   const SubmatchNode l = get(left);
@@ -1608,9 +1623,12 @@ ErrorOr<SubmatchId> SubmatchTree::make_concat(SubmatchId left,
     return left;
   SubmatchNode n{};
   n.kind = SubmatchKind::Concat;
-  n.flags = (l.can_match_empty() && r.can_match_empty())
-                ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
-                : 0;
+  n.flags =
+      ((l.can_match_empty() && r.can_match_empty())
+           ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
+           : 0) |
+      ((l.has_backrefs() || r.has_backrefs()) ? SubmatchNode::FLAG_HAS_BACKREF
+                                              : 0);
   n.fixed_len = saturate_fixed_add(l.fixed_len, r.fixed_len);
   merge_group_ranges(l, r, n.group_first, n.group_last);
   n.a = left;
@@ -1623,9 +1641,12 @@ ErrorOr<SubmatchId> SubmatchTree::make_alt(SubmatchId left, SubmatchId right) {
   const SubmatchNode r = get(right);
   SubmatchNode n{};
   n.kind = SubmatchKind::Alt;
-  n.flags = (l.can_match_empty() || r.can_match_empty())
-                ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
-                : 0;
+  n.flags =
+      ((l.can_match_empty() || r.can_match_empty())
+           ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
+           : 0) |
+      ((l.has_backrefs() || r.has_backrefs()) ? SubmatchNode::FLAG_HAS_BACKREF
+                                              : 0);
   if (l.fixed_len != VARIABLE_LEN && l.fixed_len == r.fixed_len &&
       !l.has_groups() && !r.has_groups())
     n.fixed_len = l.fixed_len;
@@ -1639,14 +1660,17 @@ ErrorOr<SubmatchId> SubmatchTree::make_alt(SubmatchId left, SubmatchId right) {
 
 ErrorOr<SubmatchId> SubmatchTree::make_repeat(SubmatchId body, uint16_t min,
                                               uint16_t max) {
+  if (min == 0 && max == 0)
+    return make_empty_str();
   const SubmatchNode b = get(body);
   if (min == 1 && max == 1)
     return body;
   SubmatchNode n{};
   n.kind = SubmatchKind::Repeat;
-  n.flags = (min == 0 || b.can_match_empty())
-                ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
-                : 0;
+  n.flags =
+      ((min == 0 || b.can_match_empty()) ? SubmatchNode::FLAG_CAN_MATCH_EMPTY
+                                         : 0) |
+      (b.has_backrefs() ? SubmatchNode::FLAG_HAS_BACKREF : 0);
   n.fixed_len = (min == max && b.fixed_len != VARIABLE_LEN)
                     ? saturate_fixed_mul(min, b.fixed_len)
                     : VARIABLE_LEN;

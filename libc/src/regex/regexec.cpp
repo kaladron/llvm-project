@@ -24,6 +24,7 @@
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/null_check.h"
 #include "src/__support/regex/regex_ast.h"
+#include "src/__support/regex/regex_backtrack.h"
 #include "src/__support/regex/regex_internal.h"
 #include "src/__support/regex/regex_matcher.h"
 #include "src/__support/regex/regex_submatch.h"
@@ -72,6 +73,40 @@ LLVM_LIBC_FUNCTION(int, regexec,
   // to internal->pool during lazy derivative evaluation, then release the lock
   // before running lock-free submatch extraction and writing caller pmatch.
   const int match_eflags = eflags & ~REG_STARTEND;
+  const bool use_backtrack =
+      internal->submatch && internal->submatch->has_backrefs();
+  if (use_backtrack) {
+    // Run the O(n) superset derivative prefilter first under internal->lock so
+    // non-matching inputs reject in linear time without entering the
+    // backtracker.
+    regex::MatchResult pre_res = regex::MatchResult::NoMatch;
+    {
+      cpp::lock_guard guard(internal->lock);
+      pre_res = regex::match(*internal, input, match_eflags);
+    }
+    if (pre_res == regex::MatchResult::NoMatch)
+      return REG_NOMATCH;
+    if (pre_res == regex::MatchResult::OutOfMemory)
+      return REG_ESPACE;
+
+    cpp::span<regmatch_t> out_pmatch =
+        want_pmatch ? cpp::span<regmatch_t>(pmatch, nmatch)
+                    : cpp::span<regmatch_t>();
+    regex::MatchResult bt_res =
+        regex::match_backtrack(*internal->submatch, input, base_offset,
+                               internal->cflags, match_eflags, out_pmatch);
+    switch (bt_res) {
+    case regex::MatchResult::Match:
+      return 0;
+    case regex::MatchResult::NoMatch:
+      return REG_NOMATCH;
+    case regex::MatchResult::OutOfMemory:
+      return REG_ESPACE;
+    }
+    LIBC_ASSERT(false);
+    __builtin_unreachable();
+  }
+
   regex::MatchSpan span{};
   regex::MatchResult res = regex::MatchResult::NoMatch;
   {

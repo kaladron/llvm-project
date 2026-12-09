@@ -44,19 +44,10 @@ ErrorOr<ExprId> emit_char_lit(uint8_t c, int cflags, ExprPool &pool) {
   return pool.make_lit(c);
 }
 
-// Returns true for backslash escape sequences that represent backreferences or
-// boundary assertions rather than escaped literal characters.
+// Returns true for backslash escape sequences that represent boundary
+// assertions rather than escaped literal characters.
 constexpr bool is_unimplemented_ere_escape(char c) {
   switch (c) {
-  case '1':
-  case '2':
-  case '3':
-  case '4':
-  case '5':
-  case '6':
-  case '7':
-  case '8':
-  case '9':
   case 'b':
   case 'B':
   case '<':
@@ -577,7 +568,8 @@ ErrorOr<ParsedNode> fold_alt(ParsedNodeStack<InlineCap> &alt_stack,
 // Parses one non-group atom (ERE or BRE) from the front of rem.
 ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
                                     bool is_ere, size_t depth,
-                                    const GroupFrame &frame, ExprPool &pool,
+                                    const GroupFrame &frame,
+                                    uint16_t &closed_groups, ExprPool &pool,
                                     SubmatchTree *submatch, bool &can_repeat,
                                     bool &emitted_bre_bol) {
   can_repeat = true;
@@ -593,6 +585,37 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
     if (!is_ere && (esc == '{' || esc == '+' || esc == '?'))
       return Error(REG_BADRPT);
     switch (esc) {
+    case '1':
+    case '2':
+    case '3':
+    case '4':
+    case '5':
+    case '6':
+    case '7':
+    case '8':
+    case '9': {
+      const uint16_t gid = static_cast<uint16_t>(esc - '0');
+      if ((closed_groups & static_cast<uint16_t>(1u << gid)) == 0)
+        return Error(REG_ESUBREG);
+      // Over-approximate \k in ExprPool with Star(any_byte) as a sound O(n)
+      // superset prefilter.
+      ByteSet any_byte;
+      any_byte.flip();
+      ErrorOr<ExprId> any_id = pool.make_byte_set(any_byte);
+      if (!any_id.has_value())
+        return Error(any_id.error());
+      ErrorOr<ExprId> superset = pool.make_star(*any_id);
+      if (!superset.has_value())
+        return Error(superset.error());
+      SubmatchId sid = INVALID_SUBMATCH_ID;
+      if (submatch != nullptr) {
+        ErrorOr<SubmatchId> br = submatch->make_backref(gid);
+        if (!br.has_value())
+          return Error(br.error());
+        sid = *br;
+      }
+      return ParsedNode{*superset, sid};
+    }
     case 'd':
     case 's':
     case 'w': {
@@ -692,6 +715,7 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
 
   if (!sc.frames.push(GroupFrame{0, 0, 0, true, false}))
     return Error(REG_ESPACE);
+  uint16_t closed_groups = 0;
 
   while (true) {
     const size_t depth = sc.frames.len - 1;
@@ -741,6 +765,8 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
         return inner;
       const uint16_t closed_gid = cur.group_id;
       sc.frames.pop();
+      if (closed_gid >= 1 && closed_gid <= 9)
+        closed_groups |= static_cast<uint16_t>(1u << closed_gid);
 
       ParsedNode group_node = *inner;
       if (submatch != nullptr) {
@@ -779,7 +805,9 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
       GroupFrame child{};
       child.alt_base = static_cast<uint32_t>(sc.alt_stack.count);
       child.atom_base = static_cast<uint32_t>(sc.atom_stack.count);
-      child.group_id = static_cast<uint16_t>(re_nsub);
+      child.group_id = (submatch != nullptr || re_nsub <= 9)
+                           ? static_cast<uint16_t>(re_nsub)
+                           : uint16_t(0);
       child.at_branch_start = true;
       child.after_leading_bol = false;
       if (!sc.frames.push(child))
@@ -791,8 +819,8 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
     bool can_repeat = true;
     bool emitted_bre_bol = false;
     ErrorOr<ParsedNode> atom =
-        parse_leaf_atom(rem, cflags, is_ere, depth, cur, pool, submatch,
-                        can_repeat, emitted_bre_bol);
+        parse_leaf_atom(rem, cflags, is_ere, depth, cur, closed_groups, pool,
+                        submatch, can_repeat, emitted_bre_bol);
     if (!atom.has_value())
       return atom;
 

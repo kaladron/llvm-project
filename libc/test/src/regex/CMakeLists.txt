@@ -15,6 +15,25 @@ if(LLVM_LIBC_FULL_BUILD AND LLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS)
   )
 
   add_libc_test(
+    regex_backref_test
+    SUITE
+      libc-regex-tests
+    SRCS
+      regex_backref_test.cpp
+    DEPENDS
+      libc.hdr.regex_macros
+      libc.hdr.types.regex_t
+      libc.hdr.types.regmatch_t
+      libc.hdr.types.regoff_t
+      libc.src.__support.CPP.scope
+      libc.src.regex.regcomp
+      libc.src.regex.regexec
+      libc.src.regex.regfree
+    CXX_STANDARD
+      20
+  )
+
+  add_libc_test(
     regex_basic_test
     SUITE
       libc-regex-tests

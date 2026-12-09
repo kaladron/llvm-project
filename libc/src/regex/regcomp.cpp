@@ -31,6 +31,43 @@
 
 namespace LIBC_NAMESPACE_DECL {
 
+namespace {
+
+// Scans pattern for an unescaped backslash followed by '1'-'9' outside bracket
+// expressions, avoiding unnecessary SubmatchTree allocation for REG_NOSUB
+// patterns containing literal "\\1" or "[\1]".
+static bool has_potential_backref(cpp::string_view p) {
+  bool in_bracket = false;
+  bool bracket_first = false;
+  for (size_t i = 0; i < p.size(); ++i) {
+    const char c = p[i];
+    if (in_bracket) {
+      if (c == ']' && !bracket_first) {
+        in_bracket = false;
+      } else if (c == '^' && bracket_first) {
+        // Leading '^' does not satisfy the first-position ']' rule.
+      } else {
+        bracket_first = false;
+      }
+      continue;
+    }
+    if (c == '[') {
+      in_bracket = true;
+      bracket_first = true;
+      continue;
+    }
+    if (c == '\\' && i + 1 < p.size()) {
+      const char next = p[i + 1];
+      if (next >= '1' && next <= '9')
+        return true;
+      ++i; // Skip escaped byte (including '\\').
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 LLVM_LIBC_FUNCTION(int, regcomp,
                    (regex_t *__restrict preg, const char *__restrict pattern,
                     int cflags)) {
@@ -55,10 +92,13 @@ LLVM_LIBC_FUNCTION(int, regcomp,
 
   const cpp::string_view pattern_view(pattern);
   cpp::unique_ptr<regex::SubmatchTree> submatch;
-  // Skip building SubmatchTree when REG_NOSUB/REG_NOSPEC is set or the pattern
-  // contains no '(' (which covers both ERE '(' and BRE '\(').
-  if (!(cflags & REG_NOSUB) && !(cflags & REG_NOSPEC) &&
-      pattern_view.find_first_of('(') != cpp::string_view::npos) {
+  // Build SubmatchTree when submatch offsets may be requested and the pattern
+  // contains '(' (covering both ERE '(' and BRE '\('), or whenever a potential
+  // backreference (\1-\9) is present (even under REG_NOSUB).
+  if (!(cflags & REG_NOSPEC) &&
+      ((!(cflags & REG_NOSUB) &&
+        pattern_view.find_first_of('(') != cpp::string_view::npos) ||
+       has_potential_backref(pattern_view))) {
     auto sm = make_unique<regex::SubmatchTree>();
     if (!sm)
       return REG_ESPACE;
@@ -71,20 +111,21 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   if (!root.has_value())
     return root.error();
 
-  // Build the reversed AST unless REG_NOSUB is set, because regexec needs it to
-  // report match offsets.
+  const bool has_backrefs = (submatch && submatch->has_backrefs());
+  // Build the reversed AST unless REG_NOSUB is set or backreference matching
+  // will handle span extraction directly.
   // TODO: The reversed AST shares the pool's node limit with the forward AST,
   // so a large pattern can fail here with REG_ESPACE although it compiles with
   // REG_NOSUB.  This limit is known and accepted for now.  Give the reversed
   // AST its own node budget.
-  if (!(cflags & REG_NOSUB)) {
+  if (!has_backrefs && !(cflags & REG_NOSUB)) {
     ErrorOr<regex::ExprId> rev = regex::reverse_expr(*root, internal->pool);
     if (!rev.has_value())
       return rev.error();
     internal->reversed_root = *rev;
-    if (re_nsub > 0)
-      internal->submatch = cpp::move(submatch);
   }
+  if (has_backrefs || (!(cflags & REG_NOSUB) && re_nsub > 0))
+    internal->submatch = cpp::move(submatch);
 
   internal->root = *root;
   internal->cflags = cflags;
