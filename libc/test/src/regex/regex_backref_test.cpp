@@ -280,3 +280,48 @@ TEST(LlvmLibcRegexBackrefTest, PosixDisambiguationAndFlagEdges) {
               REG_NOMATCH);
   }
 }
+
+TEST(LlvmLibcRegexBackrefTest, RegNosubBracketSubElementBackrefs) {
+  struct Case {
+    const char *pat;
+    int cflags;
+    const char *match_in;
+    const char *nomatch_in;
+  };
+  const Case cases[] = {
+      // POSIX bracket sub-elements ([:...:], [=...=], [....]) followed by
+      // literal '[' before ']' or '^]' must not misalign bracket tracking in
+      // regcomp's REG_NOSUB backreference prescan.
+      {R"((a)[[:alpha:][]\1)", REG_EXTENDED | REG_NOSUB, "a[a", "ab"},
+      {R"((a)[[:alpha:][]\1)", REG_EXTENDED | REG_NOSUB, "aba", "a[b"},
+      {R"(\(a\)[[:alpha:][]\1)", REG_NOSUB, "a[a", "ab"},
+      {R"((a)[[:alpha:][^]\1)", REG_EXTENDED | REG_NOSUB, "a^a", "ab"},
+      {R"((a)[[=a=][]\1)", REG_EXTENDED | REG_NOSUB, "a[a", "a[b"},
+      {R"((a)[[.a.][]\1)", REG_EXTENDED | REG_NOSUB, "aaa", "aab"},
+      {R"((a)[[.].][]\1)", REG_EXTENDED | REG_NOSUB, "a]a", "a]b"},
+      // Leading '^' only preserves the first-position ']' rule once; a second
+      // '^' is a literal element so the following ']' closes the bracket.
+      {R"((a)[^^]\1)", REG_EXTENDED | REG_NOSUB, "aba", "ab"},
+      {R"((a)[^^]\1)", REG_EXTENDED | REG_NOSUB, "aba", "a^a"},
+      // First-position ']' inside normal and negated brackets.
+      {R"((a)[]]\1)", REG_EXTENDED | REG_NOSUB, "a]a", "a]b"},
+      {R"((a)[^]]\1)", REG_EXTENDED | REG_NOSUB, "aba", "a]a"},
+      // Word-boundary bracket extension [[:<:]] before a backreference.
+      {R"((a) [[:<:]]\1)", REG_EXTENDED | REG_NOSUB, "a a", "a b"},
+      // Literal \1 inside a bracket expression or after '\\' is not a backref.
+      {R"((a)[\1])", REG_EXTENDED | REG_NOSUB, "a1", "ab"},
+      {R"((a)\\1)", REG_EXTENDED | REG_NOSUB, R"(a\1)", "aa"},
+  };
+
+  for (const Case &c : cases) {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, c.pat, c.cflags), 0)
+        << "pattern " << c.pat << "\n";
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, c.match_in, 0, nullptr, 0), 0)
+        << "pattern " << c.pat << ", input " << c.match_in << "\n";
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, c.nomatch_in, 0, nullptr, 0),
+              REG_NOMATCH)
+        << "pattern " << c.pat << ", input " << c.nomatch_in << "\n";
+  }
+}

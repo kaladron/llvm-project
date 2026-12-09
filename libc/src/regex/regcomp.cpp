@@ -43,23 +43,35 @@ constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
 // expressions, avoiding unnecessary SubmatchTree allocation for REG_NOSUB
 // patterns containing literal "\\1" or "[\1]".
 static bool has_potential_backref(cpp::string_view p) {
-  bool in_bracket = false;
-  bool bracket_first = false;
   for (size_t i = 0; i < p.size(); ++i) {
     const char c = p[i];
-    if (in_bracket) {
-      if (c == ']' && !bracket_first) {
-        in_bracket = false;
-      } else if (c == '^' && bracket_first) {
-        // Leading '^' does not satisfy the first-position ']' rule.
-      } else {
-        bracket_first = false;
-      }
-      continue;
-    }
     if (c == '[') {
-      in_bracket = true;
-      bracket_first = true;
+      // Advance past a POSIX bracket expression, matching parse_bracket_expr:
+      // optional single leading '^', optional literal ']' in first position,
+      // and nested [:...:], [=...=], and [....] sub-elements.
+      ++i;
+      if (i < p.size() && p[i] == '^')
+        ++i;
+      bool first = true;
+      while (i < p.size()) {
+        if (p[i] == ']' && !first)
+          break;
+        first = false;
+        if (p[i] == '[' && i + 1 < p.size() &&
+            (p[i + 1] == ':' || p[i + 1] == '=' || p[i + 1] == '.')) {
+          const char delim = p[i + 1];
+          size_t j = i + 2;
+          while (j + 1 < p.size() && !(p[j] == delim && p[j + 1] == ']'))
+            ++j;
+          if (j + 1 >= p.size())
+            return false; // Unclosed sub-element; parser returns REG_EBRACK.
+          i = j + 2;
+          continue;
+        }
+        ++i;
+      }
+      if (i >= p.size())
+        return false; // Unclosed bracket; parser returns REG_EBRACK.
       continue;
     }
     if (c == '\\' && i + 1 < p.size()) {
