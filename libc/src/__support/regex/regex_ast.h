@@ -299,12 +299,18 @@ LIBC_INLINE constexpr uint8_t anchor_ctx_at(cpp::string_view input, size_t pos,
   uint8_t ctx = ANCHOR_NONE;
   const bool at_buf_start = pos == 0 && !(eflags & REG_NOTBOL);
   const bool at_buf_end = pos == input.size() && !(eflags & REG_NOTEOL);
+  // Buffer anchors (\`, \A, \', \z) depend solely on buffer boundaries,
+  // matching glibc where REG_NOTBOL/REG_NOTEOL suppress only ^ and $.
+  if (pos == 0)
+    ctx |= ANCHOR_BUF_BOL;
   if (at_buf_start)
-    ctx |= ANCHOR_BOL | ANCHOR_BUF_BOL;
+    ctx |= ANCHOR_BOL;
   else if (pos > 0 && (cflags & REG_NEWLINE) && input[pos - 1] == '\n')
     ctx |= ANCHOR_BOL;
+  if (pos == input.size())
+    ctx |= ANCHOR_BUF_EOL;
   if (at_buf_end)
-    ctx |= ANCHOR_EOL | ANCHOR_BUF_EOL;
+    ctx |= ANCHOR_EOL;
   else if (pos < input.size() && (cflags & REG_NEWLINE) && input[pos] == '\n')
     ctx |= ANCHOR_EOL;
   const bool w_prev =

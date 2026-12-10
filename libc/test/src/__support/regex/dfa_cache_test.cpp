@@ -568,12 +568,20 @@ TEST(LlvmLibcRegexDfaCacheTest, ByteSetLimitFallbackAndGen1Flush) {
     ri.reversed_root = *rev;
 
     MatchSpan sp{};
+    EXPECT_EQ(ri.antimirov_fwd.get(), nullptr);
+    EXPECT_EQ(ri.antimirov_rev.get(), nullptr);
     ASSERT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxa0yy", sp),
               MatchResult::Match);
     EXPECT_EQ(sp.start, size_t(2));
     EXPECT_EQ(sp.end, size_t(4));
+    auto *cached_fwd = ri.antimirov_fwd.get();
+    auto *cached_rev = ri.antimirov_rev.get();
+    ASSERT_NE(cached_fwd, nullptr);
+    ASSERT_NE(cached_rev, nullptr);
     EXPECT_EQ(LIBC_NAMESPACE::regex::match_span(ri, "xxaZyy", sp),
               MatchResult::NoMatch);
+    EXPECT_EQ(ri.antimirov_fwd.get(), cached_fwd);
+    EXPECT_EQ(ri.antimirov_rev.get(), cached_rev);
   }
 
   // Case 2: Gen-0 fills 1,023 ByteSets (1,019 chained behind 'z' plus

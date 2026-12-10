@@ -521,6 +521,76 @@ TEST(LlvmLibcRegexSubmatchTest, StartEndSlicesAndEmbeddedNul) {
             REG_NOMATCH);
 }
 
+TEST(LlvmLibcRegexSubmatchTest, HistoryCompactionHighGroupsAndRepeatClamp) {
+  // Early-diverging multi-thread alternation on a long input must compact
+  // history without hitting MAX_HNODES (REG_ESPACE).
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "x(a|b)*y|x(a|b)*z", REG_EXTENDED),
+              0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    char input[2003];
+    input[0] = 'x';
+    for (size_t i = 1; i <= 2000; ++i)
+      input[i] = 'a';
+    input[2001] = 'z';
+    input[2002] = '\0';
+    regmatch_t pm[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, input, 3, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(2002));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(-1));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(-1));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(2000));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(2001));
+  }
+
+  // 100 sequential optional groups with nmatch = 101 must not exhaust eps_pool.
+  {
+    char pat[401];
+    for (size_t i = 0; i < 100; ++i) {
+      pat[i * 4 + 0] = '(';
+      pat[i * 4 + 1] = 'a';
+      pat[i * 4 + 2] = '?';
+      pat[i * 4 + 3] = ')';
+    }
+    pat[400] = '\0';
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[101] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 101, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(0));
+    EXPECT_EQ(pm[100].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[100].rm_eo, regoff_t(0));
+  }
+
+  // Multi-byte finite repeat body ((ab|cd)e){1,255} on a 150-byte match clamps
+  // by span_len / min_body_len (50 copies) instead of exhausting NFA states.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "((ab|cd)e){1,255}", REG_EXTENDED),
+              0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    char input[151];
+    for (size_t i = 0; i < 50; ++i) {
+      input[i * 3 + 0] = (i % 2 == 0) ? 'a' : 'c';
+      input[i * 3 + 1] = (i % 2 == 0) ? 'b' : 'd';
+      input[i * 3 + 2] = 'e';
+    }
+    input[150] = '\0';
+    regmatch_t pm[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, input, 3, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(150));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(147));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(150));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(147));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(149));
+  }
+}
+
 #if defined(LIBC_ADD_NULL_CHECKS)
 TEST(LlvmLibcRegexSubmatchTest, PmatchNullPointerCrash) {
   regex_t preg{};

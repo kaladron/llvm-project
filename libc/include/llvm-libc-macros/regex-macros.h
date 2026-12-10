@@ -40,6 +40,8 @@
 #define REG_ERANGE 11
 #define REG_ESPACE 12
 #define REG_BADRPT 13
-#define REG_INVARG 14
+// Match BSD REG_INVARG (16), leaving 14/15 unallocated (BSD
+// REG_EMPTY/REG_ASSERT and glibc REG_EEND).
+#define REG_INVARG 16
 
 #endif // LLVM_LIBC_MACROS_REGEX_MACROS_H

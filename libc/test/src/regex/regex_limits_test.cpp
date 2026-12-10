@@ -28,8 +28,8 @@
 
 TEST(LlvmLibcRegexLimitsTest, PoolExhaustionReturnsEspace) {
   // 9998 'a' bytes plus EmptySet (1) and EmptyStr (2) fill all 10000 ExprPool
-  // slots during regcomp; regexec then hits MAX_NODE_LIMIT when interning the
-  // first derivative Alt state.
+  // slots during regcomp; regexec falls back cleanly to the lock-free
+  // Antimirov NFA instead of returning REG_ESPACE when Gen-0 fills node_limit.
   // 'static' to avoid exhausting the stack on GPU targets.
   LIBC_CONSTINIT static char pattern[10000]{};
   for (size_t i = 0; i < 9998; ++i)
@@ -39,15 +39,20 @@ TEST(LlvmLibcRegexLimitsTest, PoolExhaustionReturnsEspace) {
   regex_t preg{};
   ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pattern, REG_EXTENDED | REG_NOSUB),
             0);
-  EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 0, nullptr, 0), REG_ESPACE);
+  // regexec falls back to the cached Antimirov NFA when Gen-0 fills all 10,000
+  // ExprPool slots (cached reuse across repeated calls is also verified in
+  // dfa_cache_test).
+  EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, pattern, 0, nullptr, 0), 0);
   LIBC_NAMESPACE::regfree(&preg);
 
-  // One additional byte (9999 'a's) hits MAX_NODE_LIMIT during regcomp;
-  // calling regfree afterwards must be a safe no-op.
-  pattern[9998] = 'a';
-  pattern[9999] = '\0';
-  EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pattern, REG_EXTENDED | REG_NOSUB),
-            REG_ESPACE);
+  // Nested compound repetitions compile via hash-consed Brzozowski derivatives
+  // without eager Thompson unrolling (exceeding MAX_NODE_LIMIT at 9,999
+  // literals is covered for ERE in regex_submatch_limits_test and for
+  // REG_NOSPEC in regex_flags_test so each binary stays within 1 MiB).
+  ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "((ab|cd){100}){100}",
+                                    REG_EXTENDED | REG_NOSUB),
+            0);
+  EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "abab", 0, nullptr, 0), REG_NOMATCH);
   LIBC_NAMESPACE::regfree(&preg);
 }
 

@@ -34,9 +34,13 @@ namespace LIBC_NAMESPACE_DECL {
 
 namespace {
 
-// Cap raw pattern length to reject untrusted megabyte patterns that allocate
-// few AST nodes (such as repeated bracket elements or redundant branches)
-// before allocating RegexInternal or running an unbounded strlen.
+// Early raw-input DoS guard rejecting megabyte patterns (e.g. redundant
+// bracket elements) before allocating RegexInternal or running an unbounded
+// strlen.  Structural AST capacity is independently bounded by
+// ExprPool::MAX_NODE_LIMIT (10,000 nodes), which caps literal/REG_NOSPEC
+// patterns to ~10 KB since each byte currently interns a Concat node.
+// TODO: Represent long literal runs compactly (e.g. a LiteralRun node) so
+// REG_NOSPEC / literal patterns can scale up to MAX_PATTERN_BYTES.
 constexpr size_t MAX_PATTERN_BYTES = 64 * 1024;
 
 // Scans pattern for an unescaped backslash followed by '1'-'9' outside bracket
@@ -103,6 +107,9 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   if ((cflags &
        ~(REG_EXTENDED | REG_ICASE | REG_NOSUB | REG_NEWLINE | REG_NOSPEC)) != 0)
     return REG_BADPAT;
+  // Match BSD semantics: REG_NOSPEC and REG_EXTENDED are mutually exclusive.
+  if ((cflags & (REG_EXTENDED | REG_NOSPEC)) == (REG_EXTENDED | REG_NOSPEC))
+    return REG_INVARG;
 
   const size_t pattern_len = internal::strnlen(pattern, MAX_PATTERN_BYTES + 1);
   if (pattern_len > MAX_PATTERN_BYTES)
@@ -128,8 +135,11 @@ LLVM_LIBC_FUNCTION(int, regcomp,
   }
 
   size_t re_nsub = 0;
-  ErrorOr<regex::ExprId> root = regex::parse_regex(
-      pattern_view, cflags, internal->pool, &re_nsub, submatch.get());
+  // TODO: Set utf8_mode = (MB_CUR_MAX > 1) once UTF-8 locale support lands.
+  constexpr bool utf8_mode = false;
+  ErrorOr<regex::ExprId> root =
+      regex::parse_regex(pattern_view, cflags, internal->pool, &re_nsub,
+                         submatch.get(), utf8_mode);
   if (!root.has_value())
     return root.error();
 

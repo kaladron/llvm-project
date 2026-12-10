@@ -230,12 +230,14 @@ TEST(LlvmLibcRegexBreTest, GnuExtensionsAndDeepNesting) {
               REG_NOMATCH);
   }
 
-  // Empty GNU BRE alternation branches are rejected.
-  const char *const bad_alt[] = {R"(\|)", R"(\|a)", R"(a\|)", R"(a\|\|b)",
-                                 R"(\(\|a\))", R"(\(a\|\))"};
-  for (const char *pat : bad_alt) {
+  // Empty GNU BRE alternation branches are accepted as epsilon (matching
+  // glibc).
+  const char *const empty_alt[] = {R"(\|)",     R"(\|a)",     R"(a\|)",
+                                   R"(a\|\|b)", R"(\(\|a\))", R"(\(a\|\))"};
+  for (const char *pat : empty_alt) {
     regex_t preg{};
-    EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, 0), REG_BADPAT);
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, 0), 0);
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, 0), 0);
     LIBC_NAMESPACE::regfree(&preg);
   }
 

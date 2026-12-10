@@ -55,6 +55,7 @@ add_object_library(
     libc.src.__support.CPP.utility
     libc.src.__support.error_or
     libc.src.__support.libc_assert
+    libc.src.__support.macros.attributes
     libc.src.__support.macros.config
     libc.src.__support.math_extras
   CXX_STANDARD
@@ -86,6 +87,7 @@ add_object_library(
     libc.src.__support.CPP.utility
     libc.src.__support.ctype_utils
     libc.src.__support.libc_assert
+    libc.src.__support.macros.attributes
     libc.src.__support.macros.config
     libc.src.__support.math_extras
   CXX_STANDARD
@@ -113,6 +115,7 @@ add_header_library(
 )
 
 set(regex_lock_dep "")
+set(regex_lock_opts "")
 if(NOT LIBC_CONF_THREAD_MODE STREQUAL LIBC_THREAD_MODE_SINGLE)
   if(TARGET libc.src.__support.threads.raw_rwlock AND
      LIBC_CONF_THREAD_MODE STREQUAL LIBC_THREAD_MODE_PLATFORM)
@@ -120,8 +123,10 @@ if(NOT LIBC_CONF_THREAD_MODE STREQUAL LIBC_THREAD_MODE_SINGLE)
       libc.src.__support.threads.raw_rwlock
       libc.src.__support.threads.sleep
     )
+    set(regex_lock_opts "-DLIBC_REGEX_USE_RAW_RWLOCK=1")
   else()
     set(regex_lock_dep libc.src.__support.threads.spin_lock)
+    set(regex_lock_opts "-DLIBC_REGEX_USE_RAW_RWLOCK=0")
   endif()
 endif()
 
@@ -129,10 +134,13 @@ add_header_library(
   regex_internal
   HDRS
     regex_internal.h
+  COMPILE_OPTIONS
+    ${regex_lock_opts}
   DEPENDS
     .regex_dfa_cache
     .regex_expr_pool
     .regex_submatch
+    libc.hdr.stdint_proxy
     libc.src.__support.CPP.unique_ptr
     libc.src.__support.macros.attributes
     libc.src.__support.macros.config

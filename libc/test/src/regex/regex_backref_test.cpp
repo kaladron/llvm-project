@@ -325,3 +325,46 @@ TEST(LlvmLibcRegexBackrefTest, RegNosubBracketSubElementBackrefs) {
         << "pattern " << c.pat << ", input " << c.nomatch_in << "\n";
   }
 }
+
+TEST(LlvmLibcRegexBackrefTest, LongLineFrameCapAndLongPrefixSkip) {
+  // ^\(.*\)\1$ on a 2048-byte doubled line must not hit MAX_FRAMES
+  // (REG_ESPACE).
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(^\(.*\)\1$)", 0), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    static char line[2049];
+    for (size_t i = 0; i < 1024; ++i) {
+      const char ch = static_cast<char>('a' + (i % 26));
+      line[i] = ch;
+      line[i + 1024] = ch;
+    }
+    line[2048] = '\0';
+    regmatch_t pm[2] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, line, 2, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(2048));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(1024));
+  }
+
+  // \(a\)\1 after 50,000 non-matching 'b' bytes skips impossible starts in O(1)
+  // without exhausting LIBC_CONF_REGEX_BACKTRACK_LIMIT.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(\(a\)\1)", 0), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    static char long_prefix[50003];
+    for (size_t i = 0; i < 50000; ++i)
+      long_prefix[i] = 'b';
+    long_prefix[50000] = 'a';
+    long_prefix[50001] = 'a';
+    long_prefix[50002] = '\0';
+    regmatch_t pm[2] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, long_prefix, 2, pm, 0), 0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(50000));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(50002));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(50000));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(50001));
+  }
+}

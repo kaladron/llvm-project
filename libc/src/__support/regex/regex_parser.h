@@ -28,15 +28,21 @@ namespace regex {
 // given ExprPool according to cflags (REG_EXTENDED, REG_NOSPEC, REG_ICASE,
 // REG_NEWLINE).  Optionally populates out_re_nsub with the count of
 // parenthesised subexpressions and builds out_submatch when non-null.
+// When utf8_mode is false (C/POSIX locale), '.', '[^...]', '\D'/'\S'/'\W',
+// literals, and collating elements operate byte-wise; when utf8_mode is true
+// (UTF-8 locale), they operate uniformly on valid UTF-8 code points.
 ErrorOr<ExprId> parse_regex(cpp::string_view pattern, int cflags,
                             ExprPool &pool, size_t *out_re_nsub = nullptr,
-                            SubmatchTree *out_submatch = nullptr);
+                            SubmatchTree *out_submatch = nullptr,
+                            bool utf8_mode = false);
 
 // Compatibility alias for tests calling the ERE entry point directly.
 inline ErrorOr<ExprId> parse_ere(cpp::string_view pattern, int cflags,
                                  ExprPool &pool, size_t *out_re_nsub = nullptr,
-                                 SubmatchTree *out_submatch = nullptr) {
-  return parse_regex(pattern, cflags, pool, out_re_nsub, out_submatch);
+                                 SubmatchTree *out_submatch = nullptr,
+                                 bool utf8_mode = false) {
+  return parse_regex(pattern, cflags, pool, out_re_nsub, out_submatch,
+                     utf8_mode);
 }
 
 } // namespace regex

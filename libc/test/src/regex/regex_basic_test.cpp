@@ -464,13 +464,20 @@ TEST(LlvmLibcRegexTest, AlternationAndGrouping) {
   check("()", "abc");
   check("a()b", "ab");
 
+  // Empty alternatives are accepted as epsilon (matching glibc/musl and '()').
+  check("|", "");
+  check("|a", "");
+  check("|a", "a");
+  check("a|", "");
+  check("a|", "a");
+  check("a||b", "");
+  check("a||b", "b");
+  check("(|a)b", "b");
+  check("(|a)b", "ab");
+  check("(a|)b", "b");
+  check("(a|)b", "ab");
+
   // Error condition rejections.
-  check_err("|", REG_BADPAT);
-  check_err("|a", REG_BADPAT);
-  check_err("a|", REG_BADPAT);
-  check_err("a||b", REG_BADPAT);
-  check_err("(|a)", REG_BADPAT);
-  check_err("(a|)", REG_BADPAT);
   check_err("a(", REG_EPAREN);
   check_err("(a", REG_EPAREN);
   check_err("((a)", REG_EPAREN);

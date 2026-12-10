@@ -488,7 +488,8 @@ ErrorOr<ExprId> ExprPool::make_anchor(uint8_t mask) {
   return intern(Expr::make_anchor(mask));
 }
 
-bool ExprPool::is_nullable_extended(ExprId id, uint8_t anchor_ctx) const {
+ErrorOr<bool> ExprPool::is_nullable_extended(ExprId id,
+                                             uint8_t anchor_ctx) const {
   struct NullFrame {
     ExprId right;
     bool is_concat;
@@ -564,7 +565,7 @@ bool ExprPool::is_nullable_extended(ExprId id, uint8_t anchor_ctx) const {
           continue;
         }
         if (!push_frame(e.bin.right, /*is_concat=*/true))
-          return false;
+          return Error(REG_ESPACE);
         cur = e.bin.left;
         continue;
       }
@@ -588,7 +589,7 @@ bool ExprPool::is_nullable_extended(ExprId id, uint8_t anchor_ctx) const {
           continue;
         }
         if (!push_frame(e.bin.right, /*is_concat=*/false))
-          return false;
+          return Error(REG_ESPACE);
         cur = e.bin.left;
         continue;
       }

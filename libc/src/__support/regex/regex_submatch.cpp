@@ -27,6 +27,7 @@
 #include "src/__support/checked_ptr.h"
 #include "src/__support/error_or.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/math_extras.h"
 #include "src/__support/regex/regex_ast.h"
@@ -83,7 +84,7 @@ template <typename T> struct BoundedVec {
   BoundedVec(BoundedVec &&) = delete;
   BoundedVec &operator=(BoundedVec &&) = delete;
 
-  bool reserve(size_t need, size_t max_elems) {
+  LIBC_NOINLINE bool reserve(size_t need, size_t max_elems) {
     if (need <= cap)
       return true;
     if (need > max_elems)
@@ -312,7 +313,7 @@ struct SubmatchNFA {
   uint32_t start = INVALID_STATE;
   uint32_t match = INVALID_STATE;
 
-  bool add_state(const NfaState &st, uint32_t &out_id) {
+  LIBC_NOINLINE bool add_state(const NfaState &st, uint32_t &out_id) {
     if (states.len >= MAX_NFA_STATES)
       return false;
     out_id = static_cast<uint32_t>(states.len);
@@ -341,9 +342,348 @@ struct CompileTask {
   PatchSlot entry_patch;
 };
 
+// Computes the minimum matched byte length for every SubmatchNode bottom-up so
+// finite repeat unrolling clamps by span_len / min_body_len rather than
+// span_len.
+LIBC_NOINLINE bool compute_min_lengths(const SubmatchTree &tree,
+                                       cpp::unique_ptr<uint32_t[]> &out_lens) {
+  const size_t n = tree.size();
+  if (n == 0)
+    return false;
+  auto lens = make_unique_for_overwrite<uint32_t[]>(n);
+  if (!lens)
+    return false;
+  constexpr uint32_t INF_LEN = UINT32_MAX;
+  auto sat_add = [](uint32_t a, uint32_t b) -> uint32_t {
+    if (a == INF_LEN || b == INF_LEN)
+      return INF_LEN;
+    return (a > INF_LEN - b) ? INF_LEN : (a + b);
+  };
+  auto sat_mul = [](uint32_t count, uint32_t len) -> uint32_t {
+    if (count == 0 || len == 0)
+      return 0;
+    if (len == INF_LEN || count > INF_LEN / len)
+      return INF_LEN;
+    return count * len;
+  };
+  for (size_t id = 0; id < n; ++id) {
+    const SubmatchNode &node = tree.get(static_cast<SubmatchId>(id));
+    switch (node.kind) {
+    case SubmatchKind::EmptySet:
+      lens[id] = INF_LEN;
+      break;
+    case SubmatchKind::EmptyStr:
+    case SubmatchKind::Anchor:
+    case SubmatchKind::BackRef:
+      lens[id] = 0;
+      break;
+    case SubmatchKind::Literal:
+    case SubmatchKind::ByteSet:
+      lens[id] = 1;
+      break;
+    case SubmatchKind::Group:
+      lens[id] = lens[node.a];
+      break;
+    case SubmatchKind::Concat:
+      lens[id] = sat_add(lens[node.a], lens[node.b]);
+      break;
+    case SubmatchKind::Alt:
+      lens[id] = cpp::min(lens[node.a], lens[node.b]);
+      break;
+    case SubmatchKind::Repeat:
+      lens[id] = sat_mul(node.rep_min(), lens[node.a]);
+      break;
+    }
+  }
+  out_lens = lens.take_unique();
+  return true;
+}
+
+LIBC_NOINLINE bool emit_reset(SubmatchNFA &nfa, uint16_t g_first,
+                              uint16_t g_last, uint32_t next,
+                              uint32_t &out_id) {
+  if (g_first == 0) {
+    out_id = next;
+    return true;
+  }
+  NfaState rst{};
+  rst.op = NfaOp::ResetGroups;
+  rst.out1 = next;
+  rst.val =
+      static_cast<uint32_t>(g_first) | (static_cast<uint32_t>(g_last) << 16);
+  return nfa.add_state(rst, out_id);
+}
+
+LIBC_NOINLINE bool emit_tag_open(SubmatchNFA &nfa, uint16_t rank,
+                                 uint16_t group_id, uint16_t reset_hi,
+                                 uint32_t next, uint32_t &out_id) {
+  NfaState to{};
+  to.op = NfaOp::TagOpen;
+  to.rank = rank;
+  to.out1 = next;
+  to.val =
+      static_cast<uint32_t>(group_id) | (static_cast<uint32_t>(reset_hi) << 16);
+  return nfa.add_state(to, out_id);
+}
+
+LIBC_NOINLINE bool emit_tag_close(SubmatchNFA &nfa, uint16_t rank,
+                                  uint16_t group_id, uint32_t next,
+                                  uint32_t &out_id) {
+  NfaState tc{};
+  tc.op = NfaOp::TagClose;
+  tc.rank = rank;
+  tc.out1 = next;
+  tc.val = group_id;
+  return nfa.add_state(tc, out_id);
+}
+
+LIBC_NOINLINE bool
+compile_repeat_task(const SubmatchTree &tree, const uint16_t *ranks,
+                    const uint32_t *min_lens, size_t span_len, SubmatchNFA &nfa,
+                    BoundedVec<CompileTask> &tasks, const CompileTask &task,
+                    const SubmatchNode &node, uint16_t rank) {
+  const SubmatchId body_id = node.a;
+  const SubmatchNode &body = tree.get(body_id);
+  const uint16_t body_rank = ranks[body_id];
+  const uint16_t min_rep = node.rep_min();
+  uint16_t max_rep = node.rep_max();
+  // A body with minimum matched byte length min_body_len > 0 can execute at
+  // most span_len / min_body_len times on this matched slice.
+  const uint32_t min_body_len = min_lens[body_id];
+  if (min_body_len > 0 && max_rep != REPEAT_INF && max_rep > min_rep) {
+    const size_t max_possible =
+        (min_body_len == UINT32_MAX) ? size_t(0) : (span_len / min_body_len);
+    const size_t clamped = cpp::min<size_t>(max_rep, max_possible);
+    max_rep = cpp::max(min_rep, static_cast<uint16_t>(clamped));
+  }
+  const bool need_body_tags = body.kind != SubmatchKind::Group &&
+                              body.kind != SubmatchKind::Repeat &&
+                              body.fixed_len == VARIABLE_LEN;
+
+  // Wrap the whole Repeat with paired TagOpen(rank)/TagClose(rank) so the
+  // entire repetition maximises its total length before individual
+  // iterations and never emits an unpaired Close event.
+  uint32_t rep_open = INVALID_STATE;
+  if (!emit_tag_open(nfa, rank, 0, 0, INVALID_STATE, rep_open))
+    return false;
+  task.entry_patch.apply(nfa, rep_open);
+  const PatchSlot inner_patch{rep_open, false};
+
+  uint32_t rep_exit = INVALID_STATE;
+  if (!emit_tag_close(nfa, rank, 0, task.next_state, rep_exit))
+    return false;
+
+  // Helper to push a single copy of body with paired Open/Close tags when
+  // body is variable-length and neither Group nor Repeat.
+  auto push_body = [&](uint32_t next_s, PatchSlot patch) -> bool {
+    uint32_t b_next = next_s;
+    if (need_body_tags && !emit_tag_close(nfa, body_rank, 0, next_s, b_next))
+      return false;
+    PatchSlot b_patch = patch;
+    if (need_body_tags) {
+      uint32_t b_open = INVALID_STATE;
+      if (!emit_tag_open(nfa, body_rank, 0, 0, INVALID_STATE, b_open))
+        return false;
+      patch.apply(nfa, b_open);
+      b_patch = {b_open, false};
+    }
+    return tasks.push({body_id, b_next, b_patch}, MAX_NFA_STATES);
+  };
+
+  if (max_rep == 0) {
+    uint32_t bypass = INVALID_STATE;
+    if (!emit_reset(nfa, body.group_first, body.group_last, rep_exit, bypass))
+      return false;
+    inner_patch.apply(nfa, bypass);
+    return true;
+  }
+
+  if (min_rep == 0 && max_rep == 1) {
+    NfaState sp_st{};
+    sp_st.op = NfaOp::Split;
+    sp_st.rank = INVALID_RANK;
+    uint32_t sp_s = INVALID_STATE;
+    if (!nfa.add_state(sp_st, sp_s))
+      return false;
+    uint32_t bypass = INVALID_STATE;
+    if (!emit_reset(nfa, body.group_first, body.group_last, rep_exit, bypass))
+      return false;
+    nfa.states[sp_s].out2 = bypass;
+    inner_patch.apply(nfa, sp_s);
+    return push_body(rep_exit, {sp_s, false});
+  }
+
+  // Build optional / unbounded tail first (after mandatory iterations).
+  uint32_t tail_entry = rep_exit;
+  if (max_rep == REPEAT_INF) {
+    // Single-copy star/plus loop (zero static duplication of body).
+    NfaState join_st{};
+    join_st.op = NfaOp::Jump;
+    uint32_t body_join = INVALID_STATE;
+    if (!nfa.add_state(join_st, body_join))
+      return false;
+
+    uint32_t loop_entry = body_join;
+    uint32_t loop_back_target = body_join;
+    uint32_t body_exit = INVALID_STATE;
+
+    if (body.can_match_empty()) {
+      NfaState enter_next{};
+      enter_next.op = NfaOp::IterEnter;
+      enter_next.rank = rank;
+      enter_next.aux = 0; // subsequent iteration: empty forbidden
+      enter_next.out1 = body_join;
+      if (!nfa.add_state(enter_next, loop_back_target))
+        return false;
+
+      if (min_rep <= 1) {
+        NfaState enter_first{};
+        enter_first.op = NfaOp::IterEnter;
+        enter_first.rank = rank;
+        enter_first.aux = 1; // first iteration: empty exits once, no loop
+        enter_first.out1 = body_join;
+        if (!nfa.add_state(enter_first, loop_entry))
+          return false;
+      } else {
+        loop_entry = loop_back_target;
+      }
+
+      NfaState exit_chk{};
+      exit_chk.op = NfaOp::IterExit;
+      exit_chk.rank = rank;
+      exit_chk.out1 = loop_back_target;
+      exit_chk.out2 = rep_exit;
+      if (!nfa.add_state(exit_chk, body_exit))
+        return false;
+    } else {
+      NfaState loop_sp{};
+      loop_sp.op = NfaOp::Split;
+      loop_sp.rank = INVALID_RANK;
+      loop_sp.out1 = body_join;
+      loop_sp.out2 = rep_exit;
+      if (!nfa.add_state(loop_sp, body_exit))
+        return false;
+    }
+
+    if (!push_body(body_exit, {body_join, false}))
+      return false;
+
+    if (min_rep == 0) {
+      NfaState sp_st{};
+      sp_st.op = NfaOp::Split;
+      sp_st.rank = INVALID_RANK;
+      sp_st.out1 = loop_entry;
+      uint32_t bypass = INVALID_STATE;
+      if (!emit_reset(nfa, body.group_first, body.group_last, rep_exit, bypass))
+        return false;
+      sp_st.out2 = bypass;
+      if (!nfa.add_state(sp_st, tail_entry))
+        return false;
+    } else if (min_rep == 1) {
+      tail_entry = loop_entry;
+    } else {
+      // min_rep >= 2: tail after min mandatory copies is optional.
+      NfaState opt_sp{};
+      opt_sp.op = NfaOp::Split;
+      opt_sp.rank = INVALID_RANK;
+      opt_sp.out1 = loop_entry;
+      opt_sp.out2 = rep_exit;
+      if (!nfa.add_state(opt_sp, tail_entry))
+        return false;
+    }
+  } else if (max_rep > min_rep) {
+    // Finite optional copies k = max_rep down to min_rep + 1.
+    uint32_t next_opt = INVALID_STATE;
+    for (uint16_t k = max_rep; k > min_rep; --k) {
+      const bool is_first = (min_rep == 0 && k == 1);
+      uint32_t iter_entry = INVALID_STATE;
+      if (body.can_match_empty()) {
+        NfaState exit_chk{};
+        exit_chk.op = NfaOp::IterExit;
+        exit_chk.rank = rank;
+        exit_chk.out1 = next_opt;
+        exit_chk.out2 = rep_exit;
+        uint32_t exit_s = INVALID_STATE;
+        if (!nfa.add_state(exit_chk, exit_s))
+          return false;
+
+        NfaState enter_st{};
+        enter_st.op = NfaOp::IterEnter;
+        enter_st.rank = rank;
+        enter_st.aux = is_first ? 1 : 0;
+        if (!nfa.add_state(enter_st, iter_entry))
+          return false;
+        if (!push_body(exit_s, {iter_entry, false}))
+          return false;
+      } else {
+        uint32_t after_iter = rep_exit;
+        if (next_opt != INVALID_STATE) {
+          NfaState sp_next{};
+          sp_next.op = NfaOp::Split;
+          sp_next.rank = INVALID_RANK;
+          sp_next.out1 = next_opt;
+          sp_next.out2 = rep_exit;
+          if (!nfa.add_state(sp_next, after_iter))
+            return false;
+        }
+        NfaState join_st{};
+        join_st.op = NfaOp::Jump;
+        if (!nfa.add_state(join_st, iter_entry))
+          return false;
+        if (!push_body(after_iter, {iter_entry, false}))
+          return false;
+      }
+      next_opt = iter_entry;
+    }
+
+    NfaState opt_sp{};
+    opt_sp.op = NfaOp::Split;
+    opt_sp.rank = INVALID_RANK;
+    opt_sp.out1 = next_opt;
+    if (min_rep == 0) {
+      uint32_t bypass = INVALID_STATE;
+      if (!emit_reset(nfa, body.group_first, body.group_last, rep_exit, bypass))
+        return false;
+      opt_sp.out2 = bypass;
+    } else {
+      opt_sp.out2 = rep_exit;
+    }
+    if (!nfa.add_state(opt_sp, tail_entry))
+      return false;
+  }
+
+  // Prepend mandatory copies: for min_rep == 1 with REPEAT_INF, the single
+  // loop already enforces the first mandatory iteration.
+  const uint16_t mandatory_count =
+      (max_rep == REPEAT_INF && min_rep == 1) ? 0 : min_rep;
+  uint32_t cur_next = tail_entry;
+  for (uint16_t k = mandatory_count; k > 0; --k) {
+    if (k == 1) {
+      if (!push_body(cur_next, inner_patch))
+        return false;
+      cur_next = INVALID_STATE;
+    } else {
+      NfaState join_st{};
+      join_st.op = NfaOp::Jump;
+      uint32_t join_s = INVALID_STATE;
+      if (!nfa.add_state(join_st, join_s))
+        return false;
+      if (!push_body(cur_next, {join_s, false}))
+        return false;
+      cur_next = join_s;
+    }
+  }
+  if (mandatory_count == 0)
+    inner_patch.apply(nfa, tail_entry);
+  return true;
+}
+
 // Compiles SubmatchTree into a bounded Tagged NFA iteratively.
 bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
                           size_t span_len, SubmatchNFA &nfa) {
+  cpp::unique_ptr<uint32_t[]> min_lens;
+  if (!compute_min_lengths(tree, min_lens))
+    return false;
   NfaState match_st{};
   match_st.op = NfaOp::Match;
   if (!nfa.add_state(match_st, nfa.match))
@@ -354,39 +694,13 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
                   MAX_NFA_STATES))
     return false;
 
-  auto emit_reset = [&](uint16_t g_first, uint16_t g_last, uint32_t next,
-                        uint32_t &out_id) -> bool {
-    if (g_first == 0) {
-      out_id = next;
-      return true;
-    }
-    NfaState rst{};
-    rst.op = NfaOp::ResetGroups;
-    rst.out1 = next;
-    rst.val = static_cast<uint32_t>(g_first) |
-              (static_cast<uint32_t>(g_last) << 16);
-    return nfa.add_state(rst, out_id);
-  };
-
   auto emit_tag_open = [&](uint16_t rank, uint16_t group_id, uint16_t reset_hi,
                            uint32_t next, uint32_t &out_id) -> bool {
-    NfaState to{};
-    to.op = NfaOp::TagOpen;
-    to.rank = rank;
-    to.out1 = next;
-    to.val = static_cast<uint32_t>(group_id) |
-             (static_cast<uint32_t>(reset_hi) << 16);
-    return nfa.add_state(to, out_id);
+    return regex::emit_tag_open(nfa, rank, group_id, reset_hi, next, out_id);
   };
-
   auto emit_tag_close = [&](uint16_t rank, uint16_t group_id, uint32_t next,
                             uint32_t &out_id) -> bool {
-    NfaState tc{};
-    tc.op = NfaOp::TagClose;
-    tc.rank = rank;
-    tc.out1 = next;
-    tc.val = group_id;
-    return nfa.add_state(tc, out_id);
+    return regex::emit_tag_close(nfa, rank, group_id, next, out_id);
   };
 
   while (!tasks.empty()) {
@@ -538,242 +852,11 @@ bool compile_submatch_nfa(const SubmatchTree &tree, const uint16_t *ranks,
         return false;
       break;
     }
-    case SubmatchKind::Repeat: {
-      const SubmatchId body_id = node.a;
-      const SubmatchNode &body = tree.get(body_id);
-      const uint16_t body_rank = ranks[body_id];
-      const uint16_t min_rep = node.rep_min();
-      uint16_t max_rep = node.rep_max();
-      // A non-nullable body consumes >= 1 byte per iteration, so finite upper
-      // bounds above span_len can never be reached on this matched slice.
-      if (!body.can_match_empty() && max_rep != REPEAT_INF &&
-          max_rep > min_rep) {
-        const size_t clamped = cpp::min<size_t>(max_rep, span_len);
-        max_rep = cpp::max(min_rep, static_cast<uint16_t>(clamped));
-      }
-      const bool need_body_tags = body.kind != SubmatchKind::Group &&
-                                  body.kind != SubmatchKind::Repeat &&
-                                  body.fixed_len == VARIABLE_LEN;
-
-      // Wrap the whole Repeat with paired TagOpen(rank)/TagClose(rank) so the
-      // entire repetition maximises its total length before individual
-      // iterations and never emits an unpaired Close event.
-      uint32_t rep_open = INVALID_STATE;
-      if (!emit_tag_open(rank, 0, 0, INVALID_STATE, rep_open))
+    case SubmatchKind::Repeat:
+      if (!compile_repeat_task(tree, ranks, min_lens.get(), span_len, nfa,
+                               tasks, task, node, rank))
         return false;
-      task.entry_patch.apply(nfa, rep_open);
-      const PatchSlot inner_patch{rep_open, false};
-
-      uint32_t rep_exit = INVALID_STATE;
-      if (!emit_tag_close(rank, 0, task.next_state, rep_exit))
-        return false;
-
-      // Helper to push a single copy of body with paired Open/Close tags when
-      // body is variable-length and neither Group nor Repeat.
-      auto push_body = [&](uint32_t next_s, PatchSlot patch) -> bool {
-        uint32_t b_next = next_s;
-        if (need_body_tags && !emit_tag_close(body_rank, 0, next_s, b_next))
-          return false;
-        PatchSlot b_patch = patch;
-        if (need_body_tags) {
-          uint32_t b_open = INVALID_STATE;
-          if (!emit_tag_open(body_rank, 0, 0, INVALID_STATE, b_open))
-            return false;
-          patch.apply(nfa, b_open);
-          b_patch = {b_open, false};
-        }
-        return tasks.push({body_id, b_next, b_patch}, MAX_NFA_STATES);
-      };
-
-      if (max_rep == 0) {
-        uint32_t bypass = INVALID_STATE;
-        if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
-          return false;
-        inner_patch.apply(nfa, bypass);
-        break;
-      }
-
-      if (min_rep == 0 && max_rep == 1) {
-        NfaState sp_st{};
-        sp_st.op = NfaOp::Split;
-        sp_st.rank = INVALID_RANK;
-        uint32_t sp_s = INVALID_STATE;
-        if (!nfa.add_state(sp_st, sp_s))
-          return false;
-        uint32_t bypass = INVALID_STATE;
-        if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
-          return false;
-        nfa.states[sp_s].out2 = bypass;
-        inner_patch.apply(nfa, sp_s);
-        if (!push_body(rep_exit, {sp_s, false}))
-          return false;
-        break;
-      }
-
-      // Build optional / unbounded tail first (after mandatory iterations).
-      uint32_t tail_entry = rep_exit;
-      if (max_rep == REPEAT_INF) {
-        // Single-copy star/plus loop (zero static duplication of body).
-        NfaState join_st{};
-        join_st.op = NfaOp::Jump;
-        uint32_t body_join = INVALID_STATE;
-        if (!nfa.add_state(join_st, body_join))
-          return false;
-
-        uint32_t loop_entry = body_join;
-        uint32_t loop_back_target = body_join;
-        uint32_t body_exit = INVALID_STATE;
-
-        if (body.can_match_empty()) {
-          NfaState enter_next{};
-          enter_next.op = NfaOp::IterEnter;
-          enter_next.rank = rank;
-          enter_next.aux = 0; // subsequent iteration: empty forbidden
-          enter_next.out1 = body_join;
-          if (!nfa.add_state(enter_next, loop_back_target))
-            return false;
-
-          if (min_rep <= 1) {
-            NfaState enter_first{};
-            enter_first.op = NfaOp::IterEnter;
-            enter_first.rank = rank;
-            enter_first.aux = 1; // first iteration: empty exits once, no loop
-            enter_first.out1 = body_join;
-            if (!nfa.add_state(enter_first, loop_entry))
-              return false;
-          } else {
-            loop_entry = loop_back_target;
-          }
-
-          NfaState exit_chk{};
-          exit_chk.op = NfaOp::IterExit;
-          exit_chk.rank = rank;
-          exit_chk.out1 = loop_back_target;
-          exit_chk.out2 = rep_exit;
-          if (!nfa.add_state(exit_chk, body_exit))
-            return false;
-        } else {
-          NfaState loop_sp{};
-          loop_sp.op = NfaOp::Split;
-          loop_sp.rank = INVALID_RANK;
-          loop_sp.out1 = body_join;
-          loop_sp.out2 = rep_exit;
-          if (!nfa.add_state(loop_sp, body_exit))
-            return false;
-        }
-
-        if (!push_body(body_exit, {body_join, false}))
-          return false;
-
-        if (min_rep == 0) {
-          NfaState sp_st{};
-          sp_st.op = NfaOp::Split;
-          sp_st.rank = INVALID_RANK;
-          sp_st.out1 = loop_entry;
-          uint32_t bypass = INVALID_STATE;
-          if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
-            return false;
-          sp_st.out2 = bypass;
-          if (!nfa.add_state(sp_st, tail_entry))
-            return false;
-        } else if (min_rep == 1) {
-          tail_entry = loop_entry;
-        } else {
-          // min_rep >= 2: tail after min mandatory copies is optional.
-          NfaState opt_sp{};
-          opt_sp.op = NfaOp::Split;
-          opt_sp.rank = INVALID_RANK;
-          opt_sp.out1 = loop_entry;
-          opt_sp.out2 = rep_exit;
-          if (!nfa.add_state(opt_sp, tail_entry))
-            return false;
-        }
-      } else if (max_rep > min_rep) {
-        // Finite optional copies k = max_rep down to min_rep + 1.
-        uint32_t next_opt = INVALID_STATE;
-        for (uint16_t k = max_rep; k > min_rep; --k) {
-          const bool is_first = (min_rep == 0 && k == 1);
-          uint32_t iter_entry = INVALID_STATE;
-          if (body.can_match_empty()) {
-            NfaState exit_chk{};
-            exit_chk.op = NfaOp::IterExit;
-            exit_chk.rank = rank;
-            exit_chk.out1 = next_opt;
-            exit_chk.out2 = rep_exit;
-            uint32_t exit_s = INVALID_STATE;
-            if (!nfa.add_state(exit_chk, exit_s))
-              return false;
-
-            NfaState enter_st{};
-            enter_st.op = NfaOp::IterEnter;
-            enter_st.rank = rank;
-            enter_st.aux = is_first ? 1 : 0;
-            if (!nfa.add_state(enter_st, iter_entry))
-              return false;
-            if (!push_body(exit_s, {iter_entry, false}))
-              return false;
-          } else {
-            uint32_t after_iter = rep_exit;
-            if (next_opt != INVALID_STATE) {
-              NfaState sp_next{};
-              sp_next.op = NfaOp::Split;
-              sp_next.rank = INVALID_RANK;
-              sp_next.out1 = next_opt;
-              sp_next.out2 = rep_exit;
-              if (!nfa.add_state(sp_next, after_iter))
-                return false;
-            }
-            NfaState join_st{};
-            join_st.op = NfaOp::Jump;
-            if (!nfa.add_state(join_st, iter_entry))
-              return false;
-            if (!push_body(after_iter, {iter_entry, false}))
-              return false;
-          }
-          next_opt = iter_entry;
-        }
-
-        NfaState opt_sp{};
-        opt_sp.op = NfaOp::Split;
-        opt_sp.rank = INVALID_RANK;
-        opt_sp.out1 = next_opt;
-        if (min_rep == 0) {
-          uint32_t bypass = INVALID_STATE;
-          if (!emit_reset(body.group_first, body.group_last, rep_exit, bypass))
-            return false;
-          opt_sp.out2 = bypass;
-        } else {
-          opt_sp.out2 = rep_exit;
-        }
-        if (!nfa.add_state(opt_sp, tail_entry))
-          return false;
-      }
-
-      // Prepend mandatory copies: for min_rep == 1 with REPEAT_INF, the single
-      // loop already enforces the first mandatory iteration.
-      const uint16_t mandatory_count =
-          (max_rep == REPEAT_INF && min_rep == 1) ? 0 : min_rep;
-      uint32_t cur_next = tail_entry;
-      for (uint16_t k = mandatory_count; k > 0; --k) {
-        if (k == 1) {
-          if (!push_body(cur_next, inner_patch))
-            return false;
-          cur_next = INVALID_STATE;
-        } else {
-          NfaState join_st{};
-          join_st.op = NfaOp::Jump;
-          uint32_t join_s = INVALID_STATE;
-          if (!nfa.add_state(join_st, join_s))
-            return false;
-          if (!push_body(cur_next, {join_s, false}))
-            return false;
-          cur_next = join_s;
-        }
-      }
-      if (mandatory_count == 0)
-        inner_patch.apply(nfa, tail_entry);
       break;
-    }
     }
   }
   return nfa.start != INVALID_STATE;
@@ -827,10 +910,10 @@ void sort_hnodes(BoundedVec<HNode> &v) {
 // Compares two Okui-Suzuki histories h1 and h2 that converged at the same NFA
 // state and byte offset.  Returns < 0 if h1 has higher POSIX priority, > 0 if
 // h2 has higher priority, 0 if identical, or REG_ESPACE on scratch exhaustion.
-ErrorOr<int> compare_histories(int32_t h1, int32_t h2,
-                               const BoundedVec<HNode> &arena,
-                               BoundedVec<HNode> &seq1,
-                               BoundedVec<HNode> &seq2) {
+LIBC_NOINLINE ErrorOr<int> compare_histories(int32_t h1, int32_t h2,
+                                             const BoundedVec<HNode> &arena,
+                                             BoundedVec<HNode> &seq1,
+                                             BoundedVec<HNode> &seq2) {
   if (h1 == h2)
     return 0;
 
@@ -994,6 +1077,7 @@ struct Thread {
 // Double-buffered flat tag matrix + thread list bounded by MAX_SUBMATCH_BYTES.
 struct ThreadList {
   BoundedVec<Thread> threads;
+  BoundedVec<uint32_t> free_slots;
   cpp::unique_ptr<int32_t[]> tags;
   size_t tag_stride = 0; // 2 * num_groups
   size_t tag_slot_cap = 0;
@@ -1017,10 +1101,15 @@ struct ThreadList {
 
   void clear() {
     threads.clear();
+    free_slots.clear();
     tag_slot_used = 0;
   }
 
-  bool alloc_slot(uint32_t &out_slot) {
+  LIBC_NOINLINE bool alloc_slot(uint32_t &out_slot) {
+    if (!free_slots.empty()) {
+      out_slot = free_slots.pop();
+      return true;
+    }
     if (tag_slot_used == tag_slot_cap) {
       if (tag_slot_used >= max_slots)
         return false;
@@ -1048,6 +1137,8 @@ struct ThreadList {
     return true;
   }
 
+  void release_slot(uint32_t slot) { (void)free_slots.push(slot, max_slots); }
+
   int32_t *slot_ptr(uint32_t slot) {
     return tags.get() + static_cast<size_t>(slot) * tag_stride;
   }
@@ -1056,9 +1147,85 @@ struct ThreadList {
   }
 };
 
-// Compacts the HNode arena between byte steps, retaining only nodes reachable
-// from active threads down to their global LCA.
-bool compact_history_arena(BoundedVec<HNode> &arena, ThreadList &active) {
+// Reusable scratch buffers for compact_history_arena so repeated compactions
+// inside long multi-thread matches perform zero extra heap allocations.
+struct HistoryCompactScratch {
+  cpp::unique_ptr<int32_t[]> chain_id;
+  cpp::unique_ptr<int32_t[]> new_id;
+  cpp::unique_ptr<uint32_t[]> out_deg;
+  cpp::unique_ptr<uint8_t[]> is_tip;
+  size_t node_cap = 0;
+  cpp::unique_ptr<uint64_t[]> key_ht;
+  cpp::unique_ptr<int32_t[]> key_chain;
+  size_t ht_cap = 0;
+  cpp::unique_ptr<uint16_t[]> min_rank;
+  cpp::unique_ptr<int32_t[]> min_node;
+  size_t chain_cap = 0;
+
+  bool ensure_nodes(size_t n) {
+    if (n > node_cap) {
+      size_t nc = node_cap == 0 ? 256 : node_cap;
+      while (nc < n)
+        nc *= 2;
+      if (nc > MAX_HNODES)
+        nc = MAX_HNODES;
+      auto cid = make_unique_for_overwrite<int32_t[]>(nc);
+      auto nid = make_unique_for_overwrite<int32_t[]>(nc);
+      auto deg = make_unique_for_overwrite<uint32_t[]>(nc);
+      auto tip = make_unique_for_overwrite<uint8_t[]>(nc);
+      if (!cid || !nid || !deg || !tip)
+        return false;
+      chain_id = cid.take_unique();
+      new_id = nid.take_unique();
+      out_deg = deg.take_unique();
+      is_tip = tip.take_unique();
+      node_cap = nc;
+    }
+    size_t hc = 512;
+    while (hc < n * 2)
+      hc *= 2;
+    if (hc > ht_cap) {
+      auto kh = make_unique_for_overwrite<uint64_t[]>(hc);
+      auto kc = make_unique_for_overwrite<int32_t[]>(hc);
+      if (!kh || !kc)
+        return false;
+      key_ht = kh.take_unique();
+      key_chain = kc.take_unique();
+      ht_cap = hc;
+    }
+    return true;
+  }
+
+  bool ensure_chains(size_t nchains) {
+    if (nchains > chain_cap) {
+      size_t cc = chain_cap == 0 ? 32 : chain_cap;
+      while (cc < nchains)
+        cc *= 2;
+      auto mr = make_unique_for_overwrite<uint16_t[]>(cc);
+      auto mn = make_unique_for_overwrite<int32_t[]>(cc);
+      if (!mr || !mn)
+        return false;
+      min_rank = mr.take_unique();
+      min_node = mn.take_unique();
+      chain_cap = cc;
+    }
+    return true;
+  }
+};
+
+// Compacts the HNode arena between byte steps.  Retains only nodes strictly
+// above the global LCA of active threads, drops dead IterFirst/IterNext nodes
+// (never read after advancing to the next byte), partitions the active history
+// tree into maximal non-branching chains (whose nodes share the exact same set
+// S of active descendant threads), and for each chain retains only events
+// shared with another chain plus the earliest chain-unique Open/Close event at
+// minimum rank r_min.  Any comparison within S has LCA at or below the chain's
+// bottom (skipping the chain), and any comparison between S and non-S must
+// terminate at or before that chain-unique event because all future events have
+// pos > current_pos and compare_histories orders Open/Close before Alt.
+LIBC_NOINLINE bool compact_history_arena(BoundedVec<HNode> &arena,
+                                         ThreadList &active,
+                                         HistoryCompactScratch &cs) {
   if (active.threads.len <= 1) {
     arena.clear();
     if (active.threads.len == 1)
@@ -1080,42 +1247,174 @@ bool compact_history_arena(BoundedVec<HNode> &arena, ThreadList &active) {
     lca = a;
   }
 
-  // Mark live nodes strictly above lca.
   const size_t n = arena.len;
   if (n == 0)
     return true;
-  auto remap = make_unique_for_overwrite<int32_t[]>(n);
-  if (!remap)
+  const size_t nthreads = active.threads.len;
+  if (!cs.ensure_nodes(n))
     return false;
-  for (size_t i = 0; i < n; ++i)
-    remap[i] = -1;
 
-  for (size_t i = 0; i < active.threads.len; ++i) {
-    for (int32_t cur = active.threads[i].hist; cur > lca && cur != -1;) {
-      if (remap[static_cast<size_t>(cur)] == 1)
+  constexpr int32_t CHAIN_UNSEEN = -1;
+  constexpr int32_t CHAIN_SHARED = -2;
+  for (size_t i = 0; i < n; ++i) {
+    cs.chain_id[i] = CHAIN_UNSEEN;
+    cs.out_deg[i] = 0;
+    cs.is_tip[i] = 0;
+  }
+
+  // Mark every reachable node strictly above lca and count reachable children.
+  for (size_t t = 0; t < nthreads; ++t) {
+    const int32_t h = active.threads[t].hist;
+    if (h > lca && h != -1)
+      cs.is_tip[static_cast<size_t>(h)] = 1;
+    for (int32_t cur = h; cur > lca && cur != -1;) {
+      if (cs.chain_id[static_cast<size_t>(cur)] != CHAIN_UNSEEN)
         break;
-      remap[static_cast<size_t>(cur)] = 1;
-      cur = arena[static_cast<size_t>(cur)].parent;
+      cs.chain_id[static_cast<size_t>(cur)] = CHAIN_SHARED;
+      const int32_t p = arena[static_cast<size_t>(cur)].parent;
+      if (p > lca && p != -1)
+        ++cs.out_deg[static_cast<size_t>(p)];
+      cur = p;
     }
   }
 
+  // Partition reachable nodes into maximal non-branching chains in reverse
+  // chronological order (children always have index > parent), using new_id
+  // temporarily to pass a single child's chain ID up to its parent.
+  int32_t num_chains = 0;
+  for (size_t idx = n; idx > 0; --idx) {
+    const size_t i = idx - 1;
+    if (cs.chain_id[i] == CHAIN_UNSEEN)
+      continue;
+    if (cs.is_tip[i] || cs.out_deg[i] != 1)
+      cs.chain_id[i] = num_chains++;
+    else
+      cs.chain_id[i] = cs.new_id[i];
+    const int32_t p = arena[i].parent;
+    if (p > lca && p != -1)
+      cs.new_id[static_cast<size_t>(p)] = cs.chain_id[i];
+  }
+
+  if (num_chains == 0) {
+    arena.clear();
+    for (size_t t = 0; t < nthreads; ++t)
+      active.threads[t].hist = -1;
+    return true;
+  }
+  if (!cs.ensure_chains(static_cast<size_t>(num_chains)))
+    return false;
+
+  size_t hc = 512;
+  while (hc < n * 2)
+    hc *= 2;
+  const size_t mask = hc - 1;
+  for (size_t i = 0; i < hc; ++i)
+    cs.key_ht[i] = 0;
+
+  auto hash64 = [](uint64_t x) -> size_t {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+  };
+
+  auto event_key = [](const HNode &node) -> uint64_t {
+    return (uint64_t(1) << 63) | (uint64_t(node.pos) << 24) |
+           (uint64_t(node.rank) << 8) | static_cast<uint64_t>(node.kind);
+  };
+
+  // Identify Open/Close (kind, rank, pos) events occurring in more than one
+  // maximal chain so they are preserved as CHAIN_SHARED.
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t cid = cs.chain_id[i];
+    if (cid < 0)
+      continue;
+    const HNode &node = arena[i];
+    if (node.kind != HEventKind::Open && node.kind != HEventKind::Close)
+      continue;
+    const uint64_t key = event_key(node);
+    size_t slot = hash64(key) & mask;
+    while (cs.key_ht[slot] != 0 && cs.key_ht[slot] != key)
+      slot = (slot + 1) & mask;
+    if (cs.key_ht[slot] == 0) {
+      cs.key_ht[slot] = key;
+      cs.key_chain[slot] = cid;
+    } else if (cs.key_chain[slot] != cid) {
+      cs.key_chain[slot] = CHAIN_SHARED;
+    }
+  }
+
+  for (int32_t c = 0; c < num_chains; ++c) {
+    cs.min_rank[static_cast<size_t>(c)] = INVALID_RANK;
+    cs.min_node[static_cast<size_t>(c)] = -1;
+  }
+
+  // Upgrade cross-chain matching Open/Close events to CHAIN_SHARED, and for
+  // each chain record its earliest chain-unique Open/Close node of minimum
+  // rank.
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t cid = cs.chain_id[i];
+    if (cid < 0)
+      continue;
+    const HNode &node = arena[i];
+    if (node.kind != HEventKind::Open && node.kind != HEventKind::Close)
+      continue;
+    const uint64_t key = event_key(node);
+    size_t slot = hash64(key) & mask;
+    while (cs.key_ht[slot] != key)
+      slot = (slot + 1) & mask;
+    if (cs.key_chain[slot] == CHAIN_SHARED) {
+      cs.chain_id[i] = CHAIN_SHARED;
+    } else {
+      const size_t c = static_cast<size_t>(cid);
+      if (node.rank < cs.min_rank[c]) {
+        cs.min_rank[c] = node.rank;
+        cs.min_node[c] = static_cast<int32_t>(i);
+      }
+    }
+  }
+
+  // Walk chronologically (parent < i) to filter dead/unreachable nodes and
+  // splice parent pointers in one linear pass.
   size_t write_idx = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (remap[i] != 1)
-      continue;
-    HNode node = arena[i];
-    node.parent = (node.parent > lca && node.parent != -1)
-                      ? remap[static_cast<size_t>(node.parent)]
-                      : -1;
-    remap[i] = static_cast<int32_t>(write_idx);
-    arena[write_idx] = node;
-    ++write_idx;
+    const HNode node = arena[i];
+    const int32_t mapped_parent =
+        (node.parent > lca && node.parent != -1)
+            ? cs.new_id[static_cast<size_t>(node.parent)]
+            : -1;
+    const int32_t cid = cs.chain_id[i];
+    bool keep = false;
+    if (cid != CHAIN_UNSEEN && node.kind != HEventKind::IterFirst &&
+        node.kind != HEventKind::IterNext) {
+      if (cid == CHAIN_SHARED) {
+        keep = true;
+      } else {
+        const size_t c = static_cast<size_t>(cid);
+        if (static_cast<int32_t>(i) == cs.min_node[c]) {
+          keep = true;
+        } else if (cs.min_node[c] == -1 &&
+                   (node.kind == HEventKind::AltLeft ||
+                    node.kind == HEventKind::AltRight)) {
+          keep = true;
+        }
+      }
+    }
+    if (!keep) {
+      cs.new_id[i] = mapped_parent;
+    } else {
+      HNode out = node;
+      out.parent = mapped_parent;
+      cs.new_id[i] = static_cast<int32_t>(write_idx);
+      arena[write_idx] = out;
+      ++write_idx;
+    }
   }
   arena.len = write_idx;
-  for (size_t i = 0; i < active.threads.len; ++i) {
+  for (size_t i = 0; i < nthreads; ++i) {
     const int32_t h = active.threads[i].hist;
     active.threads[i].hist =
-        (h > lca && h != -1) ? remap[static_cast<size_t>(h)] : -1;
+        (h > lca && h != -1) ? cs.new_id[static_cast<size_t>(h)] : -1;
   }
   return true;
 }
@@ -1133,6 +1432,7 @@ struct SubmatchScratch {
   ThreadList next;
   ThreadList eps_pool;
   BoundedVec<HNode> h_arena;
+  HistoryCompactScratch h_compact;
   BoundedVec<HNode> cmp_seq1;
   BoundedVec<HNode> cmp_seq2;
   BoundedVec<EpsWorkItem> eps_work;
@@ -1140,6 +1440,315 @@ struct SubmatchScratch {
   cpp::unique_ptr<uint32_t[]> eps_seen_gen;
   cpp::unique_ptr<int32_t[]> eps_best_hist;
   cpp::unique_ptr<int32_t[]> best_match_tags;
+  size_t nstates = 0;
+  size_t tracked_groups = 0;
+  size_t span_len = 0;
+  uint32_t eps_gen = 0;
+  int32_t best_match_hist = -1;
+  bool found_match = false;
+
+  LIBC_NOINLINE bool init_buffers(size_t n_states, size_t n_groups,
+                                  size_t s_len) {
+    nstates = n_states;
+    tracked_groups = n_groups;
+    span_len = s_len;
+    const size_t per_list_budget = MAX_SUBMATCH_BYTES / 3;
+    if (!curr.init(tracked_groups, per_list_budget) ||
+        !next.init(tracked_groups, per_list_budget) ||
+        !eps_pool.init(tracked_groups, per_list_budget))
+      return false;
+    {
+      auto p = make_unique_for_overwrite<int32_t[]>(nstates);
+      if (!p)
+        return false;
+      state_slot = p.take_unique();
+    }
+    {
+      auto p = make_unique_for_overwrite<uint32_t[]>(nstates);
+      if (!p)
+        return false;
+      eps_seen_gen = p.take_unique();
+    }
+    {
+      auto p = make_unique_for_overwrite<int32_t[]>(nstates);
+      if (!p)
+        return false;
+      eps_best_hist = p.take_unique();
+    }
+    {
+      auto p = make_unique_for_overwrite<int32_t[]>(curr.tag_stride);
+      if (!p)
+        return false;
+      best_match_tags = p.take_unique();
+    }
+    for (size_t i = 0; i < nstates; ++i) {
+      state_slot[i] = -1;
+      eps_seen_gen[i] = 0;
+      eps_best_hist[i] = -1;
+    }
+    return true;
+  }
+
+  bool push_hnode(int32_t parent, uint32_t pos, uint16_t rank, HEventKind kind,
+                  int32_t &out_h) {
+    if (h_arena.len >= MAX_HNODES)
+      return false;
+    out_h = static_cast<int32_t>(h_arena.len);
+    return h_arena.push({parent, pos, rank, kind, 0}, MAX_HNODES);
+  }
+
+  void copy_tags(int32_t *dst, const int32_t *src) const {
+    for (size_t i = 0; i < curr.tag_stride; ++i)
+      dst[i] = src[i];
+  }
+
+  LIBC_NOINLINE bool enqueue_eps(const SubmatchNFA &nfa, uint32_t st,
+                                 int32_t hist, uint32_t slot) {
+    if (st == INVALID_STATE) {
+      eps_pool.release_slot(slot);
+      return true;
+    }
+    const NfaOp op = nfa.states[st].op;
+    // Deduplicate intermediate epsilon states (except IterExit, where
+    // start_pos == pos checks depend on the thread's IterEnter history).
+    if (op != NfaOp::Literal && op != NfaOp::ByteSet && op != NfaOp::Match &&
+        op != NfaOp::IterExit) {
+      if (eps_seen_gen[st] == eps_gen) {
+        auto cmp = compare_histories(hist, eps_best_hist[st], h_arena, cmp_seq1,
+                                     cmp_seq2);
+        if (!cmp.has_value()) {
+          eps_pool.release_slot(slot);
+          return false;
+        }
+        if (cmp.value() >= 0) {
+          eps_pool.release_slot(slot);
+          return true;
+        }
+      }
+      eps_seen_gen[st] = eps_gen;
+      eps_best_hist[st] = hist;
+    }
+    if (!eps_work.push({st, hist, slot}, MAX_NFA_STATES * 4)) {
+      eps_pool.release_slot(slot);
+      return false;
+    }
+    return true;
+  }
+
+  // Expands epsilon transitions from eps_work at byte offset pos into dst.
+  LIBC_NOINLINE MatchResult expand_epsilon(const SubmatchNFA &nfa,
+                                           cpp::string_view input,
+                                           size_t span_start, int cflags,
+                                           int eflags, uint32_t pos,
+                                           ThreadList &dst) {
+    ++eps_gen;
+    if (eps_gen == 0) {
+      for (size_t i = 0; i < nstates; ++i)
+        eps_seen_gen[i] = 0;
+      eps_gen = 1;
+    }
+    const uint8_t ctx = anchor_ctx_at(input, span_start + pos, cflags, eflags);
+
+    while (!eps_work.empty()) {
+      EpsWorkItem item = eps_work.pop();
+      const NfaState &st = nfa.states[item.state];
+      switch (st.op) {
+      case NfaOp::Dead:
+        eps_pool.release_slot(item.tag_slot);
+        break;
+      case NfaOp::Match:
+        if (pos == span_len) {
+          bool take = !found_match;
+          if (!take) {
+            auto cmp = compare_histories(item.hist, best_match_hist, h_arena,
+                                         cmp_seq1, cmp_seq2);
+            if (!cmp.has_value())
+              return MatchResult::OutOfMemory;
+            take = cmp.value() < 0;
+          }
+          if (take) {
+            found_match = true;
+            best_match_hist = item.hist;
+            copy_tags(best_match_tags.get(), eps_pool.slot_ptr(item.tag_slot));
+          }
+        }
+        eps_pool.release_slot(item.tag_slot);
+        break;
+      case NfaOp::Literal:
+      case NfaOp::ByteSet: {
+        if (pos == span_len) {
+          eps_pool.release_slot(item.tag_slot);
+          break;
+        }
+        const int32_t existing = state_slot[item.state];
+        if (existing < 0) {
+          uint32_t dst_slot = 0;
+          if (!dst.alloc_slot(dst_slot))
+            return MatchResult::OutOfMemory;
+          copy_tags(dst.slot_ptr(dst_slot), eps_pool.slot_ptr(item.tag_slot));
+          const int32_t tidx = static_cast<int32_t>(dst.threads.len);
+          if (!dst.threads.push({item.state, item.hist, dst_slot}, nstates))
+            return MatchResult::OutOfMemory;
+          state_slot[item.state] = tidx;
+        } else {
+          Thread &cur_t = dst.threads[static_cast<size_t>(existing)];
+          auto cmp = compare_histories(item.hist, cur_t.hist, h_arena, cmp_seq1,
+                                       cmp_seq2);
+          if (!cmp.has_value())
+            return MatchResult::OutOfMemory;
+          if (cmp.value() < 0) {
+            cur_t.hist = item.hist;
+            copy_tags(dst.slot_ptr(cur_t.tag_slot),
+                      eps_pool.slot_ptr(item.tag_slot));
+          }
+        }
+        eps_pool.release_slot(item.tag_slot);
+        break;
+      }
+      case NfaOp::Anchor:
+        if ((ctx & st.aux) == st.aux) {
+          if (!enqueue_eps(nfa, st.out1, item.hist, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else {
+          eps_pool.release_slot(item.tag_slot);
+        }
+        break;
+      case NfaOp::Jump:
+        if (!enqueue_eps(nfa, st.out1, item.hist, item.tag_slot))
+          return MatchResult::OutOfMemory;
+        break;
+      case NfaOp::Split: {
+        int32_t h1 = item.hist;
+        int32_t h2 = item.hist;
+        if (st.rank != INVALID_RANK) {
+          if (!push_hnode(item.hist, pos, st.rank, HEventKind::AltLeft, h1) ||
+              !push_hnode(item.hist, pos, st.rank, HEventKind::AltRight, h2))
+            return MatchResult::OutOfMemory;
+        }
+        // Each work item owns its eps_pool slot exclusively; clone only when
+        // both branches exist so linear TagOpen/TagClose/ResetGroups mutate in
+        // place without allocating.
+        if (st.out2 != INVALID_STATE && st.out1 != INVALID_STATE) {
+          uint32_t slot2 = 0;
+          if (!eps_pool.alloc_slot(slot2))
+            return MatchResult::OutOfMemory;
+          copy_tags(eps_pool.slot_ptr(slot2), eps_pool.slot_ptr(item.tag_slot));
+          // Push out2 first so LIFO explores higher-priority out1 first.
+          if (!enqueue_eps(nfa, st.out2, h2, slot2) ||
+              !enqueue_eps(nfa, st.out1, h1, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else if (st.out1 != INVALID_STATE) {
+          if (!enqueue_eps(nfa, st.out1, h1, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else if (st.out2 != INVALID_STATE) {
+          if (!enqueue_eps(nfa, st.out2, h2, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else {
+          eps_pool.release_slot(item.tag_slot);
+        }
+        break;
+      }
+      case NfaOp::TagOpen: {
+        int32_t nh = item.hist;
+        if (!push_hnode(item.hist, pos, st.rank, HEventKind::Open, nh))
+          return MatchResult::OutOfMemory;
+        const uint16_t gid = static_cast<uint16_t>(st.val & 0xFFFFu);
+        const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
+        if (gid > 0 && gid <= tracked_groups) {
+          int32_t *t = eps_pool.slot_ptr(item.tag_slot);
+          t[(gid - 1) * 2] = static_cast<int32_t>(pos);
+          t[(gid - 1) * 2 + 1] = UNSET_TAG;
+          // Reset all strictly enclosed inner groups on outer group entry.
+          const uint16_t reset_end =
+              cpp::min(g_last, static_cast<uint16_t>(tracked_groups));
+          for (uint16_t g = static_cast<uint16_t>(gid + 1); g <= reset_end;
+               ++g) {
+            t[(g - 1) * 2] = UNSET_TAG;
+            t[(g - 1) * 2 + 1] = UNSET_TAG;
+          }
+        }
+        if (!enqueue_eps(nfa, st.out1, nh, item.tag_slot))
+          return MatchResult::OutOfMemory;
+        break;
+      }
+      case NfaOp::TagClose: {
+        int32_t nh = item.hist;
+        if (!push_hnode(item.hist, pos, st.rank, HEventKind::Close, nh))
+          return MatchResult::OutOfMemory;
+        const uint16_t gid = static_cast<uint16_t>(st.val & 0xFFFFu);
+        if (gid > 0 && gid <= tracked_groups) {
+          int32_t *t = eps_pool.slot_ptr(item.tag_slot);
+          t[(gid - 1) * 2 + 1] = static_cast<int32_t>(pos);
+        }
+        if (!enqueue_eps(nfa, st.out1, nh, item.tag_slot))
+          return MatchResult::OutOfMemory;
+        break;
+      }
+      case NfaOp::ResetGroups: {
+        const uint16_t g_first = static_cast<uint16_t>(st.val & 0xFFFFu);
+        const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
+        if (g_first > 0 && g_first <= tracked_groups) {
+          int32_t *t = eps_pool.slot_ptr(item.tag_slot);
+          const uint16_t reset_end =
+              cpp::min(g_last, static_cast<uint16_t>(tracked_groups));
+          for (uint16_t g = g_first; g <= reset_end; ++g) {
+            t[(g - 1) * 2] = UNSET_TAG;
+            t[(g - 1) * 2 + 1] = UNSET_TAG;
+          }
+        }
+        if (!enqueue_eps(nfa, st.out1, item.hist, item.tag_slot))
+          return MatchResult::OutOfMemory;
+        break;
+      }
+      case NfaOp::IterEnter: {
+        int32_t nh = item.hist;
+        const HEventKind ek =
+            st.aux != 0 ? HEventKind::IterFirst : HEventKind::IterNext;
+        if (!push_hnode(item.hist, pos, st.rank, ek, nh))
+          return MatchResult::OutOfMemory;
+        if (!enqueue_eps(nfa, st.out1, nh, item.tag_slot))
+          return MatchResult::OutOfMemory;
+        break;
+      }
+      case NfaOp::IterExit: {
+        const int empty_kind =
+            check_empty_iter(item.hist, st.rank, pos, h_arena);
+        if (empty_kind == 2) {
+          eps_pool.release_slot(item.tag_slot);
+          break; // Forbidden empty subsequent iteration.
+        }
+        if (empty_kind == 1) {
+          // Empty first iteration may exit once, never loop.
+          if (!enqueue_eps(nfa, st.out2, item.hist, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else if (st.out2 != INVALID_STATE && st.out1 != INVALID_STATE) {
+          // Non-empty iteration may exit or continue looping.
+          uint32_t slot2 = 0;
+          if (!eps_pool.alloc_slot(slot2))
+            return MatchResult::OutOfMemory;
+          copy_tags(eps_pool.slot_ptr(slot2), eps_pool.slot_ptr(item.tag_slot));
+          if (!enqueue_eps(nfa, st.out2, item.hist, slot2) ||
+              !enqueue_eps(nfa, st.out1, item.hist, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else if (st.out1 != INVALID_STATE) {
+          if (!enqueue_eps(nfa, st.out1, item.hist, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else if (st.out2 != INVALID_STATE) {
+          if (!enqueue_eps(nfa, st.out2, item.hist, item.tag_slot))
+            return MatchResult::OutOfMemory;
+        } else {
+          eps_pool.release_slot(item.tag_slot);
+        }
+        break;
+      }
+      }
+    }
+
+    // Clear touched state_slot entries for the next byte step.
+    for (size_t i = 0; i < dst.threads.len; ++i)
+      state_slot[dst.threads[i].state] = -1;
+    return MatchResult::Match;
+  }
 };
 
 MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
@@ -1156,58 +1765,8 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
   if (!scratch_ptr)
     return MatchResult::OutOfMemory;
   SubmatchScratch &sc = *scratch_ptr;
-
-  // Budget working memory across curr, next, and epsilon scratch tag pools
-  // within MAX_SUBMATCH_BYTES (256 KiB).
-  const size_t per_list_budget = MAX_SUBMATCH_BYTES / 3;
-  if (!sc.curr.init(tracked_groups, per_list_budget) ||
-      !sc.next.init(tracked_groups, per_list_budget) ||
-      !sc.eps_pool.init(tracked_groups, per_list_budget))
+  if (!sc.init_buffers(nstates, tracked_groups, span_len))
     return MatchResult::OutOfMemory;
-
-  {
-    auto p = make_unique_for_overwrite<int32_t[]>(nstates);
-    if (!p)
-      return MatchResult::OutOfMemory;
-    sc.state_slot = p.take_unique();
-  }
-  {
-    auto p = make_unique_for_overwrite<uint32_t[]>(nstates);
-    if (!p)
-      return MatchResult::OutOfMemory;
-    sc.eps_seen_gen = p.take_unique();
-  }
-  {
-    auto p = make_unique_for_overwrite<int32_t[]>(nstates);
-    if (!p)
-      return MatchResult::OutOfMemory;
-    sc.eps_best_hist = p.take_unique();
-  }
-  {
-    auto p = make_unique_for_overwrite<int32_t[]>(sc.curr.tag_stride);
-    if (!p)
-      return MatchResult::OutOfMemory;
-    sc.best_match_tags = p.take_unique();
-  }
-
-  for (size_t i = 0; i < nstates; ++i) {
-    sc.state_slot[i] = -1;
-    sc.eps_seen_gen[i] = 0;
-    sc.eps_best_hist[i] = -1;
-  }
-
-  auto push_hnode = [&](int32_t parent, uint32_t pos, uint16_t rank,
-                        HEventKind kind, int32_t &out_h) -> bool {
-    if (sc.h_arena.len >= MAX_HNODES)
-      return false;
-    out_h = static_cast<int32_t>(sc.h_arena.len);
-    return sc.h_arena.push({parent, pos, rank, kind, 0}, MAX_HNODES);
-  };
-
-  auto copy_tags = [&](int32_t *dst, const int32_t *src) {
-    for (size_t i = 0; i < sc.curr.tag_stride; ++i)
-      dst[i] = src[i];
-  };
 
   // Seed initial thread at nfa.start with all group tags unset (-1).
   uint32_t init_slot = 0;
@@ -1217,227 +1776,16 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
   for (size_t i = 0; i < sc.eps_pool.tag_stride; ++i)
     init_tags[i] = UNSET_TAG;
 
-  uint32_t eps_gen = 0;
-  int32_t best_match_hist = -1;
-  bool found_match = false;
-
-  // Expands epsilon transitions from sc.eps_work at byte offset pos into dst.
-  auto expand_epsilon = [&](uint32_t pos, ThreadList &dst) -> MatchResult {
-    ++eps_gen;
-    if (eps_gen == 0) {
-      for (size_t i = 0; i < nstates; ++i)
-        sc.eps_seen_gen[i] = 0;
-      eps_gen = 1;
-    }
-    const uint8_t ctx = anchor_ctx_at(input, span.start + pos, cflags, eflags);
-
-    auto enqueue_eps = [&](uint32_t st, int32_t hist, uint32_t slot) -> bool {
-      if (st == INVALID_STATE)
-        return true;
-      const NfaOp op = nfa.states[st].op;
-      // Deduplicate intermediate epsilon states (except IterExit, where
-      // start_pos == pos checks depend on the thread's IterEnter history).
-      if (op != NfaOp::Literal && op != NfaOp::ByteSet && op != NfaOp::Match &&
-          op != NfaOp::IterExit) {
-        if (sc.eps_seen_gen[st] == eps_gen) {
-          auto cmp = compare_histories(hist, sc.eps_best_hist[st], sc.h_arena,
-                                       sc.cmp_seq1, sc.cmp_seq2);
-          if (!cmp.has_value())
-            return false;
-          if (cmp.value() >= 0)
-            return true;
-        }
-        sc.eps_seen_gen[st] = eps_gen;
-        sc.eps_best_hist[st] = hist;
-      }
-      return sc.eps_work.push({st, hist, slot}, MAX_NFA_STATES * 4);
-    };
-
-    while (!sc.eps_work.empty()) {
-      EpsWorkItem item = sc.eps_work.pop();
-      const NfaState &st = nfa.states[item.state];
-      switch (st.op) {
-      case NfaOp::Dead:
-        break;
-      case NfaOp::Match:
-        if (pos == span_len) {
-          bool take = !found_match;
-          if (!take) {
-            auto cmp = compare_histories(item.hist, best_match_hist, sc.h_arena,
-                                         sc.cmp_seq1, sc.cmp_seq2);
-            if (!cmp.has_value())
-              return MatchResult::OutOfMemory;
-            take = cmp.value() < 0;
-          }
-          if (take) {
-            found_match = true;
-            best_match_hist = item.hist;
-            copy_tags(sc.best_match_tags.get(),
-                      sc.eps_pool.slot_ptr(item.tag_slot));
-          }
-        }
-        break;
-      case NfaOp::Literal:
-      case NfaOp::ByteSet: {
-        if (pos == span_len)
-          break;
-        const int32_t existing = sc.state_slot[item.state];
-        if (existing < 0) {
-          uint32_t dst_slot = 0;
-          if (!dst.alloc_slot(dst_slot))
-            return MatchResult::OutOfMemory;
-          copy_tags(dst.slot_ptr(dst_slot),
-                    sc.eps_pool.slot_ptr(item.tag_slot));
-          const int32_t tidx = static_cast<int32_t>(dst.threads.len);
-          if (!dst.threads.push({item.state, item.hist, dst_slot}, nstates))
-            return MatchResult::OutOfMemory;
-          sc.state_slot[item.state] = tidx;
-        } else {
-          Thread &cur_t = dst.threads[static_cast<size_t>(existing)];
-          auto cmp = compare_histories(item.hist, cur_t.hist, sc.h_arena,
-                                       sc.cmp_seq1, sc.cmp_seq2);
-          if (!cmp.has_value())
-            return MatchResult::OutOfMemory;
-          if (cmp.value() < 0) {
-            cur_t.hist = item.hist;
-            copy_tags(dst.slot_ptr(cur_t.tag_slot),
-                      sc.eps_pool.slot_ptr(item.tag_slot));
-          }
-        }
-        break;
-      }
-      case NfaOp::Anchor:
-        if ((ctx & st.aux) == st.aux) {
-          if (!enqueue_eps(st.out1, item.hist, item.tag_slot))
-            return MatchResult::OutOfMemory;
-        }
-        break;
-      case NfaOp::Jump:
-        if (!enqueue_eps(st.out1, item.hist, item.tag_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      case NfaOp::Split: {
-        int32_t h1 = item.hist;
-        int32_t h2 = item.hist;
-        if (st.rank != INVALID_RANK) {
-          if (!push_hnode(item.hist, pos, st.rank, HEventKind::AltLeft, h1) ||
-              !push_hnode(item.hist, pos, st.rank, HEventKind::AltRight, h2))
-            return MatchResult::OutOfMemory;
-        }
-        // Push out2 first so LIFO explores higher-priority out1 first.
-        if (!enqueue_eps(st.out2, h2, item.tag_slot) ||
-            !enqueue_eps(st.out1, h1, item.tag_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      }
-      case NfaOp::TagOpen: {
-        int32_t nh = item.hist;
-        if (!push_hnode(item.hist, pos, st.rank, HEventKind::Open, nh))
-          return MatchResult::OutOfMemory;
-        const uint16_t gid = static_cast<uint16_t>(st.val & 0xFFFFu);
-        const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
-        uint32_t new_slot = item.tag_slot;
-        if (gid > 0 && gid <= tracked_groups) {
-          if (!sc.eps_pool.alloc_slot(new_slot))
-            return MatchResult::OutOfMemory;
-          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
-          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
-          t[(gid - 1) * 2] = static_cast<int32_t>(pos);
-          t[(gid - 1) * 2 + 1] = UNSET_TAG;
-          // Reset all strictly enclosed inner groups on outer group entry.
-          const uint16_t reset_end =
-              cpp::min(g_last, static_cast<uint16_t>(tracked_groups));
-          for (uint16_t g = static_cast<uint16_t>(gid + 1); g <= reset_end;
-               ++g) {
-            t[(g - 1) * 2] = UNSET_TAG;
-            t[(g - 1) * 2 + 1] = UNSET_TAG;
-          }
-        }
-        if (!enqueue_eps(st.out1, nh, new_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      }
-      case NfaOp::TagClose: {
-        int32_t nh = item.hist;
-        if (!push_hnode(item.hist, pos, st.rank, HEventKind::Close, nh))
-          return MatchResult::OutOfMemory;
-        const uint16_t gid = static_cast<uint16_t>(st.val & 0xFFFFu);
-        uint32_t new_slot = item.tag_slot;
-        if (gid > 0 && gid <= tracked_groups) {
-          if (!sc.eps_pool.alloc_slot(new_slot))
-            return MatchResult::OutOfMemory;
-          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
-          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
-          t[(gid - 1) * 2 + 1] = static_cast<int32_t>(pos);
-        }
-        if (!enqueue_eps(st.out1, nh, new_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      }
-      case NfaOp::ResetGroups: {
-        const uint16_t g_first = static_cast<uint16_t>(st.val & 0xFFFFu);
-        const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
-        uint32_t new_slot = item.tag_slot;
-        if (g_first > 0 && g_first <= tracked_groups) {
-          if (!sc.eps_pool.alloc_slot(new_slot))
-            return MatchResult::OutOfMemory;
-          int32_t *t = sc.eps_pool.slot_ptr(new_slot);
-          copy_tags(t, sc.eps_pool.slot_ptr(item.tag_slot));
-          const uint16_t reset_end =
-              cpp::min(g_last, static_cast<uint16_t>(tracked_groups));
-          for (uint16_t g = g_first; g <= reset_end; ++g) {
-            t[(g - 1) * 2] = UNSET_TAG;
-            t[(g - 1) * 2 + 1] = UNSET_TAG;
-          }
-        }
-        if (!enqueue_eps(st.out1, item.hist, new_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      }
-      case NfaOp::IterEnter: {
-        int32_t nh = item.hist;
-        const HEventKind ek =
-            st.aux != 0 ? HEventKind::IterFirst : HEventKind::IterNext;
-        if (!push_hnode(item.hist, pos, st.rank, ek, nh))
-          return MatchResult::OutOfMemory;
-        if (!enqueue_eps(st.out1, nh, item.tag_slot))
-          return MatchResult::OutOfMemory;
-        break;
-      }
-      case NfaOp::IterExit: {
-        const int empty_kind =
-            check_empty_iter(item.hist, st.rank, pos, sc.h_arena);
-        if (empty_kind == 2)
-          break; // Forbidden empty subsequent iteration.
-        if (empty_kind == 1) {
-          // Empty first iteration may exit once, never loop.
-          if (!enqueue_eps(st.out2, item.hist, item.tag_slot))
-            return MatchResult::OutOfMemory;
-        } else {
-          // Non-empty iteration may exit or continue looping.
-          if (!enqueue_eps(st.out2, item.hist, item.tag_slot) ||
-              !enqueue_eps(st.out1, item.hist, item.tag_slot))
-            return MatchResult::OutOfMemory;
-        }
-        break;
-      }
-      }
-    }
-
-    // Clear touched state_slot entries for the next byte step.
-    for (size_t i = 0; i < dst.threads.len; ++i)
-      sc.state_slot[dst.threads[i].state] = -1;
-    return MatchResult::Match;
-  };
-
   if (!sc.eps_work.push({nfa.start, -1, init_slot}, MAX_NFA_STATES * 4))
     return MatchResult::OutOfMemory;
-  MatchResult r = expand_epsilon(0, sc.curr);
+  MatchResult r =
+      sc.expand_epsilon(nfa, input, span.start, cflags, eflags, 0, sc.curr);
   if (r != MatchResult::Match)
     return r;
 
   // Step through each byte of the already-isolated match slice [span.start,
   // span.end).
+  size_t h_compact_threshold = 256;
   for (size_t i = 0; i < span_len; ++i) {
     const uint8_t c = static_cast<uint8_t>(input[span.start + i]);
     const uint32_t next_pos = static_cast<uint32_t>(i + 1);
@@ -1458,12 +1806,13 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
       uint32_t eslot = 0;
       if (!sc.eps_pool.alloc_slot(eslot))
         return MatchResult::OutOfMemory;
-      copy_tags(sc.eps_pool.slot_ptr(eslot), sc.curr.slot_ptr(th.tag_slot));
+      sc.copy_tags(sc.eps_pool.slot_ptr(eslot), sc.curr.slot_ptr(th.tag_slot));
       if (!sc.eps_work.push({st.out1, th.hist, eslot}, MAX_NFA_STATES * 4))
         return MatchResult::OutOfMemory;
     }
 
-    r = expand_epsilon(next_pos, sc.next);
+    r = sc.expand_epsilon(nfa, input, span.start, cflags, eflags, next_pos,
+                          sc.next);
     if (r != MatchResult::Match)
       return r;
 
@@ -1474,15 +1823,19 @@ MatchResult run_submatch_nfa(const SubmatchNFA &nfa, const SubmatchTree &tree,
     cpp::swap(sc.curr.tag_slot_cap, sc.next.tag_slot_cap);
     cpp::swap(sc.curr.tag_slot_used, sc.next.tag_slot_used);
 
-    // Compact or reset history arena between bytes so long deterministic
-    // matches use O(1) history memory.
-    if (sc.curr.threads.len <= 1 || sc.h_arena.len > MAX_HNODES / 2) {
-      if (!compact_history_arena(sc.h_arena, sc.curr))
+    // Compact or reset history arena between bytes with a geometric threshold
+    // so long deterministic and early-diverging multi-thread matches stay
+    // O(1) in both history memory and amortized compaction work.
+    if (next_pos < span_len &&
+        (sc.curr.threads.len <= 1 || sc.h_arena.len >= h_compact_threshold)) {
+      if (!compact_history_arena(sc.h_arena, sc.curr, sc.h_compact))
         return MatchResult::OutOfMemory;
+      h_compact_threshold =
+          cpp::min(MAX_HNODES, cpp::max(size_t(256), sc.h_arena.len * 2));
     }
   }
 
-  if (!found_match)
+  if (!sc.found_match)
     return MatchResult::NoMatch;
 
   for (size_t g = 1; g <= tracked_groups; ++g) {

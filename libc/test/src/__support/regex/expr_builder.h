@@ -52,7 +52,9 @@ public:
   }
   bool is_nullable(regex::ExprId id,
                    uint8_t anchor_ctx = regex::ANCHOR_NONE) const {
-    return pool.is_nullable(id, anchor_ctx);
+    auto res = pool.is_nullable(id, anchor_ctx);
+    EXPECT_TRUE(res.has_value());
+    return res.has_value() && *res;
   }
   regex::ExprId star(regex::ExprId body) {
     return unwrap(pool.make_star(body));

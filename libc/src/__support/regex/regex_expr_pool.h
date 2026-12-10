@@ -137,7 +137,7 @@ class ExprPool {
   bool allocate_block();
   bool allocate_gen1_block();
   bool grow_hashtable();
-  bool is_nullable_extended(ExprId id, uint8_t anchor_ctx) const;
+  ErrorOr<bool> is_nullable_extended(ExprId id, uint8_t anchor_ctx) const;
 
   struct ReverseExprIdStack;
 
@@ -284,8 +284,9 @@ public:
   /// Evaluates whether id can match the empty string at a boundary position
   /// with the given active AnchorKind bitmask.  Uses the 4-bit nullable_mask
   /// fast path in O(1) whenever no extended word/buffer anchors affect
-  /// nullability.
-  bool is_nullable(ExprId id, uint8_t anchor_ctx) const {
+  /// nullability; returns Error(REG_ESPACE) on heap OOM during extended anchor
+  /// evaluation.
+  ErrorOr<bool> is_nullable(ExprId id, uint8_t anchor_ctx) const {
     const Expr e = get(id);
     if (LIBC_UNLIKELY(e.has_extended_anchors))
       return is_nullable_extended(id, anchor_ctx);

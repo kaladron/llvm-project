@@ -329,8 +329,8 @@ TEST(LlvmLibcRegexMatcherTest, ParseEreEscapesAndErrors) {
   }
 
   ErrorOr<ExprId> empty_pipe = parse_ere("|", REG_EXTENDED, pool);
-  ASSERT_FALSE(empty_pipe.has_value());
-  EXPECT_EQ(empty_pipe.error(), REG_BADPAT);
+  ASSERT_TRUE(empty_pipe.has_value());
+  EXPECT_EQ(match(pool, *empty_pipe, ""), MatchResult::Match);
 
   ErrorOr<ExprId> unclosed_paren = parse_ere("(", REG_EXTENDED, pool);
   ASSERT_FALSE(unclosed_paren.has_value());
@@ -809,8 +809,13 @@ TEST(LlvmLibcRegexMatcherTest, AnchorNullabilityMaskAndInvalidIds) {
     ASSERT_TRUE(next.has_value()) << "iteration " << i;
     chain = *next;
   }
-  EXPECT_FALSE(pool.is_nullable(chain, ANCHOR_NONE));
-  EXPECT_TRUE(pool.is_nullable(chain, ANCHOR_BOL));
-  EXPECT_FALSE(pool.is_nullable(chain, ANCHOR_EOL));
-  EXPECT_TRUE(pool.is_nullable(chain, ANCHOR_BOL | ANCHOR_EOL));
+  auto check_null = [&](ExprId id, uint8_t ctx) {
+    auto res = pool.is_nullable(id, ctx);
+    EXPECT_TRUE(res.has_value());
+    return res.has_value() && *res;
+  };
+  EXPECT_FALSE(check_null(chain, ANCHOR_NONE));
+  EXPECT_TRUE(check_null(chain, ANCHOR_BOL));
+  EXPECT_FALSE(check_null(chain, ANCHOR_EOL));
+  EXPECT_TRUE(check_null(chain, ANCHOR_BOL | ANCHOR_EOL));
 }

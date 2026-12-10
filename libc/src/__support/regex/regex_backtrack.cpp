@@ -28,6 +28,7 @@
 #include "src/__support/checked_ptr.h"
 #include "src/__support/ctype_utils.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/math_extras.h"
 #include "src/__support/regex/regex_ast.h"
@@ -43,8 +44,8 @@ constexpr uint16_t INVALID_RANK = UINT16_MAX;
 constexpr uint32_t MAX_BT_INSTS = 8192;
 constexpr uint16_t MAX_BT_REPEATS = 1024;
 constexpr size_t MAX_MEMO_BYTES = 32 * 1024;
-constexpr size_t MAX_FRAME_BYTES = 32 * 1024;
-constexpr size_t MAX_EVENTS = 4096;
+constexpr size_t MAX_FRAME_BYTES = 1024 * 1024;
+constexpr size_t MAX_EVENTS = 65536;
 constexpr int32_t UNSET_POS = -1;
 
 struct CaptureSpan {
@@ -118,7 +119,7 @@ template <typename T> struct SmallBuf {
   SmallBuf(SmallBuf &&) = delete;
   SmallBuf &operator=(SmallBuf &&) = delete;
 
-  bool reserve(size_t need, size_t max_len) {
+  LIBC_NOINLINE bool reserve(size_t need, size_t max_len) {
     if (need > max_len)
       return false;
     if (need <= cap)
@@ -175,6 +176,8 @@ struct BtProg {
   uint16_t backref_mask = 0;
   uint16_t num_memo_pcs = 0;
   uint8_t bol_anchor_kind = ANCHOR_NONE;
+  bool can_start_empty = true;
+  ByteSet first_bytes{};
 
   bool add_inst(const BtInst &inst, uint32_t &out_pc) {
     if (insts.len >= MAX_BT_INSTS)
@@ -207,8 +210,9 @@ struct CompileTask {
 
 // Assigns iterative pre-order AST ranks (parent < left child < right child)
 // matching POSIX subexpression precedence.
-static bool assign_preorder_ranks(const SubmatchTree &tree,
-                                  cpp::unique_ptr<uint16_t[]> &out_ranks) {
+LIBC_NOINLINE static bool
+assign_preorder_ranks(const SubmatchTree &tree,
+                      cpp::unique_ptr<uint16_t[]> &out_ranks) {
   const size_t n = tree.size();
   if (n == 0 || n >= INVALID_RANK)
     return false;
@@ -277,8 +281,9 @@ static uint8_t leading_bol_anchor(const SubmatchTree &tree) {
   return ANCHOR_NONE;
 }
 
-static bool emit_reset_inst(BtProg &prog, uint16_t g_first, uint16_t g_last,
-                            uint32_t next_pc, uint32_t &out_pc) {
+LIBC_NOINLINE static bool emit_reset_inst(BtProg &prog, uint16_t g_first,
+                                          uint16_t g_last, uint32_t next_pc,
+                                          uint32_t &out_pc) {
   BtInst inst{};
   inst.op = BtOp::ResetGroups;
   inst.val =
@@ -287,8 +292,9 @@ static bool emit_reset_inst(BtProg &prog, uint16_t g_first, uint16_t g_last,
   return prog.add_inst(inst, out_pc);
 }
 
-static bool emit_tag_event(BtProg &prog, uint16_t rank, BtEventKind kind,
-                           uint32_t next_pc, uint32_t &out_pc) {
+LIBC_NOINLINE static bool emit_tag_event(BtProg &prog, uint16_t rank,
+                                         BtEventKind kind, uint32_t next_pc,
+                                         uint32_t &out_pc) {
   BtInst inst{};
   inst.op = BtOp::TagEvent;
   inst.aux = static_cast<uint8_t>(kind);
@@ -299,8 +305,9 @@ static bool emit_tag_event(BtProg &prog, uint16_t rank, BtEventKind kind,
 
 // Computes exact backward reachability to any BtOp::BackRef instruction in
 // O(ninsts) time using a CSR reverse adjacency list and BFS worklist.
-static bool compute_reaches_backref(const BtProg &prog,
-                                    cpp::unique_ptr<uint8_t[]> &out_reaches) {
+LIBC_NOINLINE static bool
+compute_reaches_backref(const BtProg &prog,
+                        cpp::unique_ptr<uint8_t[]> &out_reaches) {
   const size_t ninsts = prog.insts.len;
   auto reaches = make_unique<uint8_t[]>(ninsts);
   if (!reaches)
@@ -375,11 +382,162 @@ static bool compute_reaches_backref(const BtProg &prog,
 
 // Iteratively compiles SubmatchTree into a bounded bytecode program with
 // paired POSIX precedence tags and O(N) backward BackRef reachability.
-static bool compile_backtrack_prog(const SubmatchTree &tree, BtProg &prog) {
+LIBC_NOINLINE static void compute_first_bytes(const SubmatchTree &tree,
+                                              ByteSet &out_first,
+                                              bool &out_can_start_empty) {
+  out_first.reset();
+  const SubmatchId root = tree.root();
+  if (root == INVALID_SUBMATCH_ID) {
+    out_can_start_empty = false;
+    return;
+  }
+  out_can_start_empty = tree.get(root).can_match_empty();
+  if (out_can_start_empty)
+    return;
+  SmallBuf<SubmatchId> stack;
+  if (!stack.push(root, SubmatchTree::MAX_NODES)) {
+    out_can_start_empty = true;
+    return;
+  }
+  while (!stack.empty()) {
+    const SubmatchNode &node = tree.get(stack.pop());
+    switch (node.kind) {
+    case SubmatchKind::EmptySet:
+    case SubmatchKind::EmptyStr:
+    case SubmatchKind::Anchor:
+      break;
+    case SubmatchKind::BackRef:
+      // Conservatively allow any byte if a backreference is reachable at start.
+      out_can_start_empty = true;
+      return;
+    case SubmatchKind::Literal:
+      out_first.set(node.lit_lo());
+      out_first.set(node.lit_hi());
+      break;
+    case SubmatchKind::ByteSet: {
+      const ByteSet &bs = tree.get_byte_set(node.a);
+      for (size_t b = 0; b < BYTE_SET_BITS; ++b)
+        if (bs.test(b))
+          out_first.set(b);
+      break;
+    }
+    case SubmatchKind::Group:
+      if (!stack.push(node.a, SubmatchTree::MAX_NODES)) {
+        out_can_start_empty = true;
+        return;
+      }
+      break;
+    case SubmatchKind::Alt:
+      if (!stack.push(node.a, SubmatchTree::MAX_NODES) ||
+          !stack.push(node.b, SubmatchTree::MAX_NODES)) {
+        out_can_start_empty = true;
+        return;
+      }
+      break;
+    case SubmatchKind::Concat:
+      if (!stack.push(node.a, SubmatchTree::MAX_NODES)) {
+        out_can_start_empty = true;
+        return;
+      }
+      if (tree.get(node.a).can_match_empty() &&
+          !stack.push(node.b, SubmatchTree::MAX_NODES)) {
+        out_can_start_empty = true;
+        return;
+      }
+      break;
+    case SubmatchKind::Repeat:
+      if (node.rep_max() > 0 && !stack.push(node.a, SubmatchTree::MAX_NODES)) {
+        out_can_start_empty = true;
+        return;
+      }
+      break;
+    }
+  }
+}
+
+LIBC_NOINLINE static bool
+compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
+                         BtProg &prog, SmallBuf<CompileTask> &work,
+                         const CompileTask &task, const SubmatchNode &node,
+                         uint16_t rank) {
+  const uint16_t min_rep = node.rep_min();
+  const uint16_t max_rep = node.rep_max();
+  const SubmatchNode &body = tree.get(node.a);
+
+  if (prog.repeats.len >= MAX_BT_REPEATS)
+    return false;
+  const uint16_t rep_id = static_cast<uint16_t>(prog.repeats.len);
+  RepMeta meta{};
+  meta.min = min_rep;
+  meta.max = max_rep;
+  meta.g_first = body.group_first;
+  meta.g_last = body.group_last;
+  if (!prog.repeats.push(meta, MAX_BT_REPEATS))
+    return false;
+
+  // Wrap the whole Repeat with paired Open/Close tags so whole-repetition
+  // span maximizes before inner/following subexpressions (e.g. (a|aa)+\1).
+  uint32_t rep_exit = INVALID_PC;
+  if (!emit_tag_event(prog, rank, BtEventKind::Close, task.next_pc, rep_exit))
+    return false;
+
+  BtInst loop_inst{};
+  loop_inst.op = BtOp::RepLoop;
+  loop_inst.val = rep_id;
+  loop_inst.out2 = rep_exit;
+  uint32_t loop_pc = INVALID_PC;
+  if (!prog.add_inst(loop_inst, loop_pc))
+    return false;
+
+  uint32_t outer_open_pc = INVALID_PC;
+  if (!emit_tag_event(prog, rank, BtEventKind::Open, loop_pc, outer_open_pc))
+    return false;
+
+  BtInst enter_inst{};
+  enter_inst.op = BtOp::RepEnter;
+  enter_inst.val = rep_id;
+  enter_inst.aux = task.unsafe_loop ? 0 : 1; // Memoisation candidate.
+  enter_inst.out1 = outer_open_pc;
+  uint32_t enter_pc = INVALID_PC;
+  if (!prog.add_inst(enter_inst, enter_pc))
+    return false;
+  task.entry_patch.apply(prog, enter_pc);
+
+  // Emit paired per-iteration Open/Close tags on ungrouped variable-length
+  // Repeat bodies so earlier iterations maximize before later iterations.
+  // Positive fixed-length bodies (e.g., '.', '[a-z]', 'ab') have a unique
+  // iteration partition once the outer Repeat span is fixed.
+  const bool need_body_tags =
+      body.kind != SubmatchKind::Group && body.kind != SubmatchKind::Repeat &&
+      body.kind != SubmatchKind::EmptyStr &&
+      (body.fixed_len == VARIABLE_LEN || body.fixed_len == 0);
+  uint32_t body_next = loop_pc;
+  PatchTarget body_patch{loop_pc, false};
+  if (need_body_tags) {
+    if (!emit_tag_event(prog, ranks[node.a], BtEventKind::Close, loop_pc,
+                        body_next))
+      return false;
+    uint32_t body_open = INVALID_PC;
+    if (!emit_tag_event(prog, ranks[node.a], BtEventKind::Open, INVALID_PC,
+                        body_open))
+      return false;
+    body_patch.apply(prog, body_open);
+    body_patch = {body_open, false};
+  }
+
+  const bool body_unsafe = task.unsafe_loop || min_rep > 1 ||
+                           max_rep != REPEAT_INF || body.can_match_empty();
+  return work.push({node.a, body_next, body_patch, body_unsafe},
+                   MAX_BT_INSTS * 2);
+}
+
+LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
+                                                 BtProg &prog) {
   cpp::unique_ptr<uint16_t[]> ranks;
   if (!assign_preorder_ranks(tree, ranks))
     return false;
   prog.bol_anchor_kind = leading_bol_anchor(tree);
+  compute_first_bytes(tree, prog.first_bytes, prog.can_start_empty);
 
   BtInst match_inst{};
   match_inst.op = BtOp::Match;
@@ -565,78 +723,11 @@ static bool compile_backtrack_prog(const SubmatchTree &tree, BtProg &prog) {
         return false;
       break;
     }
-    case SubmatchKind::Repeat: {
-      const uint16_t min_rep = node.rep_min();
-      const uint16_t max_rep = node.rep_max();
-      const SubmatchNode &body = tree.get(node.a);
-
-      if (prog.repeats.len >= MAX_BT_REPEATS)
-        return false;
-      const uint16_t rep_id = static_cast<uint16_t>(prog.repeats.len);
-      RepMeta meta{};
-      meta.min = min_rep;
-      meta.max = max_rep;
-      meta.g_first = body.group_first;
-      meta.g_last = body.group_last;
-      if (!prog.repeats.push(meta, MAX_BT_REPEATS))
-        return false;
-
-      // Wrap the whole Repeat with paired Open/Close tags so whole-repetition
-      // span maximizes before inner/following subexpressions (e.g. (a|aa)+\1).
-      uint32_t rep_exit = INVALID_PC;
-      if (!emit_tag_event(prog, rank, BtEventKind::Close, task.next_pc,
-                          rep_exit))
-        return false;
-
-      BtInst loop_inst{};
-      loop_inst.op = BtOp::RepLoop;
-      loop_inst.val = rep_id;
-      loop_inst.out2 = rep_exit;
-      uint32_t loop_pc = INVALID_PC;
-      if (!prog.add_inst(loop_inst, loop_pc))
-        return false;
-
-      uint32_t outer_open_pc = INVALID_PC;
-      if (!emit_tag_event(prog, rank, BtEventKind::Open, loop_pc,
-                          outer_open_pc))
-        return false;
-
-      BtInst enter_inst{};
-      enter_inst.op = BtOp::RepEnter;
-      enter_inst.val = rep_id;
-      enter_inst.aux = task.unsafe_loop ? 0 : 1; // Memoisation candidate.
-      enter_inst.out1 = outer_open_pc;
-      uint32_t enter_pc = INVALID_PC;
-      if (!prog.add_inst(enter_inst, enter_pc))
-        return false;
-      task.entry_patch.apply(prog, enter_pc);
-
-      // Emit paired per-iteration Open/Close tags on ungrouped Repeat bodies so
-      // earlier iterations maximize before later iterations.
-      const bool need_body_tags = body.kind != SubmatchKind::Group &&
-                                  body.kind != SubmatchKind::Repeat &&
-                                  body.kind != SubmatchKind::EmptyStr;
-      uint32_t body_next = loop_pc;
-      PatchTarget body_patch{loop_pc, false};
-      if (need_body_tags) {
-        if (!emit_tag_event(prog, ranks[node.a], BtEventKind::Close, loop_pc,
-                            body_next))
-          return false;
-        uint32_t body_open = INVALID_PC;
-        if (!emit_tag_event(prog, ranks[node.a], BtEventKind::Open, INVALID_PC,
-                            body_open))
-          return false;
-        body_patch.apply(prog, body_open);
-        body_patch = {body_open, false};
-      }
-
-      const bool body_unsafe = task.unsafe_loop || min_rep > 1 ||
-                               max_rep != REPEAT_INF || body.can_match_empty();
-      if (!work.push({node.a, body_next, body_patch, body_unsafe},
-                     MAX_BT_INSTS * 2))
+    case SubmatchKind::Repeat:
+      if (!compile_backtrack_repeat(tree, ranks.get(), prog, work, task, node,
+                                    rank))
         return false;
       break;
-    }
     }
   }
 
@@ -836,7 +927,8 @@ static_assert(sizeof(BacktrackFrame) == 16,
 constexpr size_t MAX_FRAMES = MAX_FRAME_BYTES / sizeof(BacktrackFrame);
 
 // Encapsulated caller-local backtracking state keeping stack frames tiny and
-// memory strictly bounded (frames <= 32 KiB, visited_words <= 32 KiB).
+// memory strictly bounded (frames lazily grown up to 1 MiB, visited_words <=
+// 32 KiB).
 struct BacktrackState {
   BtProg prog;
   cpp::unique_ptr<BacktrackFrame[]> frames;
@@ -853,6 +945,7 @@ struct BacktrackState {
   SmallBuf<BtEvent> cmp_s2;
   size_t num_groups = 0;
   size_t steps = 0;
+  size_t step_limit = LIBC_CONF_REGEX_BACKTRACK_LIMIT;
   uint32_t match_epoch = 0;
   bool has_best = false;
   uint32_t best_end = 0;
@@ -864,6 +957,13 @@ struct BacktrackState {
   bool init(const SubmatchTree &tree, size_t input_len) {
     if (!compile_backtrack_prog(tree, prog))
       return false;
+    const size_t base_limit =
+        static_cast<size_t>(LIBC_CONF_REGEX_BACKTRACK_LIMIT);
+    const size_t max_linear_bonus = base_limit * 16;
+    const size_t linear_bonus = (input_len >= max_linear_bonus / 16)
+                                    ? max_linear_bonus
+                                    : (input_len * 16);
+    step_limit = base_limit + linear_bonus;
     num_groups = tree.num_groups();
     {
       auto c = make_unique<CaptureSpan[]>(num_groups + 1);
@@ -921,7 +1021,7 @@ struct BacktrackState {
   }
 
   bool consume_step() {
-    if (steps >= static_cast<size_t>(LIBC_CONF_REGEX_BACKTRACK_LIMIT))
+    if (steps >= step_limit)
       return false;
     ++steps;
     return true;
@@ -1062,6 +1162,10 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
   // POSIX leftmost-longest: scan start positions S in ascending order and stop
   // at the first S that yields any match, maximizing E and submatches from S.
   for (uint32_t start = 0; start <= max_start; ++start) {
+    if (!st.prog.can_start_empty &&
+        (start >= input_len ||
+         !st.prog.first_bytes.test(static_cast<uint8_t>(input[start]))))
+      continue;
     st.reset_for_start();
     if (!st.push_exec(st.prog.start, start))
       return MatchResult::OutOfMemory;

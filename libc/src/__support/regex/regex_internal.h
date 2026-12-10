@@ -14,6 +14,7 @@
 #ifndef LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_INTERNAL_H
 #define LLVM_LIBC_SRC___SUPPORT_REGEX_REGEX_INTERNAL_H
 
+#include "hdr/stdint_proxy.h"
 #include "src/__support/CPP/unique_ptr.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
@@ -24,9 +25,10 @@
 
 #if defined(LIBC_THREAD_MODE) && LIBC_THREAD_MODE == LIBC_THREAD_MODE_SINGLE
 #define LIBC_REGEX_LOCK_MODE_NOOP 1
-#elif (defined(__linux__) || defined(__APPLE__)) &&                            \
-    (!defined(LIBC_THREAD_MODE) ||                                             \
-     LIBC_THREAD_MODE == LIBC_THREAD_MODE_PLATFORM)
+#elif (!defined(LIBC_THREAD_MODE) ||                                           \
+       LIBC_THREAD_MODE == LIBC_THREAD_MODE_PLATFORM) &&                       \
+    (defined(LIBC_REGEX_USE_RAW_RWLOCK) ? LIBC_REGEX_USE_RAW_RWLOCK            \
+                                        : defined(__linux__))
 #define LIBC_REGEX_LOCK_MODE_RAW_RWLOCK 1
 #include "src/__support/threads/raw_rwlock.h"
 #include "src/__support/threads/sleep.h"
@@ -99,6 +101,110 @@ public:
   RegexWriteGuard &operator=(const RegexWriteGuard &) = delete;
 };
 
+/// Node kind inside a lazily compiled Antimirov / Bit-Vector fallback NFA.
+enum class NfaKind : uint8_t {
+  Dead,
+  Accept,
+  Literal,
+  ByteSet,
+  Anchor,
+  Split,
+  BitVecRepeat,
+};
+
+/// Compact 16-byte state for the lock-free Antimirov / Bit-Vector fallback NFA.
+struct NfaState {
+  NfaKind kind = NfaKind::Dead;
+  uint8_t data8_a = 0; // Literal.lo or Anchor.mask
+  uint8_t data8_b = 0; // Literal.hi
+  uint8_t bv_min = 0;
+  uint16_t bv_max = 0;
+  uint16_t bv_idx = 0;
+  uint32_t out1 = 0;
+  uint32_t out2 = 0; // Split.out2, ByteSet id, or UINT32_MAX for Literal BV
+
+  static constexpr NfaState make_accept() {
+    NfaState s;
+    s.kind = NfaKind::Accept;
+    return s;
+  }
+  static constexpr NfaState make_literal(uint8_t lo, uint8_t hi, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::Literal;
+    s.data8_a = lo;
+    s.data8_b = hi;
+    s.out1 = out;
+    return s;
+  }
+  static constexpr NfaState make_byte_set(uint32_t bs_id, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::ByteSet;
+    s.out1 = out;
+    s.out2 = bs_id;
+    return s;
+  }
+  static constexpr NfaState make_anchor(uint8_t mask, uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::Anchor;
+    s.data8_a = mask;
+    s.out1 = out;
+    return s;
+  }
+  static constexpr NfaState make_split(uint32_t o1, uint32_t o2) {
+    NfaState s;
+    s.kind = NfaKind::Split;
+    s.out1 = o1;
+    s.out2 = o2;
+    return s;
+  }
+  static constexpr NfaState make_bv_lit(uint8_t lo, uint8_t hi, uint8_t min_r,
+                                        uint16_t max_r, uint16_t idx,
+                                        uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::BitVecRepeat;
+    s.data8_a = lo;
+    s.data8_b = hi;
+    s.bv_min = min_r;
+    s.bv_max = max_r;
+    s.bv_idx = idx;
+    s.out1 = out;
+    s.out2 = UINT32_MAX;
+    return s;
+  }
+  static constexpr NfaState make_bv_set(uint32_t bs_id, uint8_t min_r,
+                                        uint16_t max_r, uint16_t idx,
+                                        uint32_t out) {
+    NfaState s;
+    s.kind = NfaKind::BitVecRepeat;
+    s.bv_min = min_r;
+    s.bv_max = max_r;
+    s.bv_idx = idx;
+    s.out1 = out;
+    s.out2 = bs_id;
+    return s;
+  }
+};
+static_assert(sizeof(NfaState) == 16);
+
+/// Compiled Thompson + Bit-Vector fallback NFA built lazily from immutable
+/// Gen-0 AST nodes and cached on RegexInternal for lock-free reuse across
+/// subsequent fallback regexec calls.
+struct AntimirovNFA {
+  cpp::unique_ptr<NfaState[]> states;
+  uint32_t num_states = 0;
+  uint32_t cap = 0;
+  uint32_t start = 0;
+  uint32_t accept = 0;
+  uint16_t num_bvs = 0;
+
+  AntimirovNFA() = default;
+  AntimirovNFA(AntimirovNFA &&) = delete;
+  AntimirovNFA &operator=(AntimirovNFA &&) = delete;
+
+  bool alloc_state(uint32_t &out_id);
+  bool compile(const ExprPool &pool, ExprId root);
+};
+
 /// Internal state stored in regex_t::__internal after a successful regcomp.
 struct RegexInternal {
   /// Arena and hash-consing table for the pattern AST and derivative states.
@@ -124,6 +230,11 @@ struct RegexInternal {
   /// Lazily allocated byte-class compressed DFA transition cache (allocated on
   /// first regexec so regcomp heap footprint stays compact).
   cpp::unique_ptr<DFACache> dfa_cache;
+  /// Lazily compiled immutable forward and reverse Antimirov fallback NFAs
+  /// (null until a pattern first triggers FallbackNFA; reused lock-free once
+  /// built).
+  cpp::unique_ptr<AntimirovNFA> antimirov_fwd;
+  cpp::unique_ptr<AntimirovNFA> antimirov_rev;
 };
 
 /// Extracts a required leading single-byte literal from an immutable Gen-0 AST

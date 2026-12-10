@@ -393,8 +393,13 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
     EXPECT_FALSE(fresh.is_valid_input(INVALID_EXPR_ID));
     EXPECT_EQ(fresh.get(EMPTY_SET_ID).kind, ExprKind::EmptySet);
     EXPECT_EQ(fresh.get(EMPTY_STR_ID).kind, ExprKind::EmptyStr);
-    EXPECT_FALSE(fresh.is_nullable(EMPTY_SET_ID, ANCHOR_NONE));
-    EXPECT_TRUE(fresh.is_nullable(EMPTY_STR_ID, ANCHOR_NONE));
+    auto expect_null = [&](ExprId id, uint8_t ctx, bool expected) {
+      auto res = fresh.is_nullable(id, ctx);
+      ASSERT_TRUE(res.has_value());
+      EXPECT_EQ(*res, expected);
+    };
+    expect_null(EMPTY_SET_ID, ANCHOR_NONE, false);
+    expect_null(EMPTY_STR_ID, ANCHOR_NONE, true);
     EXPECT_EQ(fresh.allocated_bytes(), size_t(0));
     auto expect_badpat = [](const auto &res) {
       ASSERT_FALSE(res.has_value());
@@ -438,11 +443,11 @@ TEST(LlvmLibcRegexExprTest, BoundsGuardsAndNullableMask) {
   EXPECT_TRUE(b.get(bow).has_extended_anchors);
   EXPECT_TRUE(b.get(bow_or_eow).has_extended_anchors);
   EXPECT_TRUE(b.get(bow_and_bol).has_extended_anchors);
-  EXPECT_TRUE(b.raw().is_nullable(bow_or_eow, ANCHOR_BOW));
-  EXPECT_TRUE(b.raw().is_nullable(bow_or_eow, ANCHOR_EOW));
-  EXPECT_FALSE(b.raw().is_nullable(bow_or_eow, ANCHOR_BOL));
-  EXPECT_TRUE(b.raw().is_nullable(bow_and_bol, ANCHOR_BOW | ANCHOR_BOL));
-  EXPECT_FALSE(b.raw().is_nullable(bow_and_bol, ANCHOR_BOW));
+  EXPECT_TRUE(b.is_nullable(bow_or_eow, ANCHOR_BOW));
+  EXPECT_TRUE(b.is_nullable(bow_or_eow, ANCHOR_EOW));
+  EXPECT_FALSE(b.is_nullable(bow_or_eow, ANCHOR_BOL));
+  EXPECT_TRUE(b.is_nullable(bow_and_bol, ANCHOR_BOW | ANCHOR_BOL));
+  EXPECT_FALSE(b.is_nullable(bow_and_bol, ANCHOR_BOW));
 }
 
 TEST(LlvmLibcRegexExprTest, DeepConcatFlatteningAndPrefixCoalesce) {

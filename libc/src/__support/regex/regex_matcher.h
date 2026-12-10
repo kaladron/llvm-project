@@ -84,13 +84,11 @@ MatchResult match_antimirov(const ExprPool &pool, const ExprId pattern,
                             cpp::string_view input, int cflags = 0,
                             int eflags = 0);
 
-/// Lock-free Antimirov fallback for a compiled RegexInternal.
-LIBC_INLINE MatchResult match_antimirov(const RegexInternal &internal,
-                                        cpp::string_view input,
-                                        int eflags = 0) {
-  return match_antimirov(internal.pool, internal.root, input, internal.cflags,
-                         eflags);
-}
+/// Lock-free Antimirov fallback for a compiled RegexInternal (lazily compiles
+/// and caches internal.antimirov_fwd under internal.lock on first fallback,
+/// then executes lock-free; caller must NOT hold internal.lock).
+MatchResult match_antimirov(RegexInternal &internal, cpp::string_view input,
+                            int eflags = 0);
 
 /// Evaluates whether pattern matches any substring of input using lazy
 /// Brzozowski derivatives, falling back to match_antimirov on frozen pools.
@@ -121,14 +119,13 @@ MatchResult match_span_antimirov(const ExprPool &pool, const ExprId pattern,
                                  cpp::string_view input, MatchSpan &span,
                                  int cflags = 0, int eflags = 0);
 
-/// Lock-free Antimirov span search for a compiled RegexInternal.
-LIBC_INLINE MatchResult match_span_antimirov(const RegexInternal &internal,
-                                             cpp::string_view input,
-                                             MatchSpan &span, int eflags = 0) {
-  return match_span_antimirov(internal.pool, internal.root,
-                              internal.reversed_root, input, span,
-                              internal.cflags, eflags);
-}
+/// Lock-free Antimirov span search for a compiled RegexInternal (lazily
+/// compiles and caches internal.antimirov_fwd/antimirov_rev under
+/// internal.lock on first fallback, then executes lock-free; caller must NOT
+/// hold internal.lock).
+MatchResult match_span_antimirov(RegexInternal &internal,
+                                 cpp::string_view input, MatchSpan &span,
+                                 int eflags = 0);
 
 /// Finds the POSIX leftmost-longest whole-match byte span [start, end) of
 /// pattern in input.  reversed_pattern must be reverse_expr(pattern, pool).

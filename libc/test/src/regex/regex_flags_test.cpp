@@ -18,6 +18,7 @@
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/scope.h"
 #include "src/__support/CPP/string_view.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/regex/regex_expr_pool.h"
 #include "src/__support/regex/regex_parser.h"
 #include "src/regex/regcomp.h"
@@ -98,14 +99,20 @@ TEST(LlvmLibcRegexFlagsTest, IcaseBracketsAndPosixClasses) {
 }
 
 TEST(LlvmLibcRegexFlagsTest, NospecLiteralPatterns) {
-  // REG_NOSPEC works both with and without REG_EXTENDED and disables every
-  // metacharacter and backslash escape.
+  // REG_NOSPEC disables every metacharacter and backslash escape; combining it
+  // with REG_EXTENDED is rejected with REG_INVARG (matching BSD).
+  {
+    regex_t preg{};
+    EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, "a.c", REG_EXTENDED | REG_NOSPEC),
+              REG_INVARG);
+    LIBC_NAMESPACE::regfree(&preg);
+  }
   check_match("abc", "abc", REG_NOSPEC, 0, 0, 3);
   check_match("abc", "xabcy", REG_NOSPEC, 0, 1, 4);
   check_match("abc", "xyz", REG_NOSPEC, REG_NOMATCH);
 
-  check_match("a.c", "a.c", REG_EXTENDED | REG_NOSPEC, 0, 0, 3);
-  check_match("a.c", "abc", REG_EXTENDED | REG_NOSPEC, REG_NOMATCH);
+  check_match("a.c", "a.c", REG_NOSPEC, 0, 0, 3);
+  check_match("a.c", "abc", REG_NOSPEC, REG_NOMATCH);
   check_match("a*b", "aba*b", REG_NOSPEC, 0, 2, 5);
   check_match("a*b", "ab", REG_NOSPEC, REG_NOMATCH);
   check_match("a*b", "aaab", REG_NOSPEC, REG_NOMATCH);
@@ -156,16 +163,34 @@ TEST(LlvmLibcRegexFlagsTest, WordBoundariesAndBufferAnchors) {
   check_match(R"(\<)", "", REG_EXTENDED, REG_NOMATCH);
   check_match(R"(\>)", "", REG_EXTENDED, REG_NOMATCH);
 
-  // Buffer anchors \A / \` and \Z / \z / \' ignore embedded newlines even under
-  // REG_NEWLINE (unlike ^ and $).
+  // Buffer anchors \A / \` and \z / \' ignore embedded newlines even under
+  // REG_NEWLINE and are unaffected by REG_NOTBOL / REG_NOTEOL (matching glibc
+  // \` / \').  \Z is not aliased to \z and matches literal 'Z'.
   check_match(R"(\Afoo)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, 0, 0, 3);
   check_match(R"(\Afoo)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
   check_match(R"(\`foo)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
-  check_match(R"(foo\Z)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, 0, 4, 7);
-  check_match(R"(foo\Z)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\Z)", "fooZ", REG_EXTENDED | REG_NEWLINE, 0, 0, 4);
+  check_match(R"(foo\Z)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
+  check_match(R"(foo\z)", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, 0, 4, 7);
   check_match(R"(foo\z)", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
   check_match(R"(foo\')", "foo\nbar", REG_EXTENDED | REG_NEWLINE, REG_NOMATCH);
   check_match(R"(foo\')", "bar\nfoo", REG_EXTENDED | REG_NEWLINE, 0, 4, 7);
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(\`foo\')", REG_EXTENDED), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foo", 0, nullptr,
+                                      REG_NOTBOL | REG_NOTEOL),
+              0);
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(\Afoo\z)", REG_EXTENDED), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foo", 0, nullptr,
+                                      REG_NOTBOL | REG_NOTEOL),
+              0);
+  }
 
   // Compound extended-anchor alternation/concatenation nullability and
   // subgroup capture.
@@ -180,5 +205,18 @@ TEST(LlvmLibcRegexFlagsTest, WordBoundariesAndBufferAnchors) {
     EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
     EXPECT_EQ(pm[1].rm_so, regoff_t(4));
     EXPECT_EQ(pm[1].rm_eo, regoff_t(7));
+  }
+
+  // REG_NOSPEC literal patterns are also bounded by ExprPool::MAX_NODE_LIMIT
+  // (9999 'a's returns REG_ESPACE).
+  {
+    LIBC_CONSTINIT static char lit_9999[10000]{};
+    for (size_t i = 0; i < 9999; ++i)
+      lit_9999[i] = 'a';
+    lit_9999[9999] = '\0';
+    regex_t preg{};
+    EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, lit_9999, REG_NOSPEC | REG_NOSUB),
+              REG_ESPACE);
+    LIBC_NAMESPACE::regfree(&preg);
   }
 }

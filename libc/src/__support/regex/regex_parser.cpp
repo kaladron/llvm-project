@@ -26,6 +26,7 @@
 #include "src/__support/ctype_utils.h"
 #include "src/__support/error_or.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/math_extras.h"
 #include "src/__support/regex/regex_ast.h"
@@ -48,8 +49,16 @@ ErrorOr<ExprId> emit_char_lit(uint8_t c, int cflags, ExprPool &pool) {
   return pool.make_lit(c);
 }
 
+struct BracketElem {
+  char32_t cp = 0;
+  bool is_multibyte = false;
+};
+
 // Parses a single collating element [[.c.]] or equivalence class [[=c=]].
-constexpr ErrorOr<uint8_t> parse_coll_elem(cpp::string_view &rem) {
+// When utf8_mode is enabled, accepts any single valid multi-byte UTF-8 code
+// point in addition to single-byte elements.
+constexpr ErrorOr<BracketElem> parse_coll_elem(cpp::string_view &rem,
+                                               bool utf8_mode) {
   LIBC_ASSERT(rem.starts_with("[.") || rem.starts_with("[="));
   cpp::string_view close_delim = rem.starts_with("[.") ? ".]" : "=]";
   rem.remove_prefix(2);
@@ -64,10 +73,18 @@ constexpr ErrorOr<uint8_t> parse_coll_elem(cpp::string_view &rem) {
   cpp::string_view elem = rem.substr(0, delim_pos);
   rem.remove_prefix(delim_pos + 2);
   if (elem.size() == 1)
-    return static_cast<uint8_t>(elem.front());
+    return BracketElem{
+        static_cast<char32_t>(static_cast<uint8_t>(elem.front())), false};
   // "one" is Henry Spencer's cname.h ASCII collating-element test fixture.
   if (elem == "one")
-    return static_cast<uint8_t>('1');
+    return BracketElem{static_cast<char32_t>('1'), false};
+  if (utf8_mode && !elem.empty() &&
+      static_cast<uint8_t>(elem.front()) >= 0x80) {
+    char32_t cp = 0;
+    size_t len = 0;
+    if (decode_utf8_prefix(elem, cp, len) && len == elem.size() && len >= 2)
+      return BracketElem{cp, true};
+  }
   return Error(REG_ECOLLATE);
 }
 
@@ -88,25 +105,23 @@ ErrorOr<ParsedNode> wrap_leaf(ErrorOr<ExprId> expr_res, const ExprPool &pool,
   return ParsedNode{*expr_res, *sid};
 }
 
-struct BracketElem {
-  char32_t cp = 0;
-  bool is_multibyte = false;
-};
-
 struct Utf8Range {
   char32_t lo = 0;
   char32_t hi = 0;
 };
 
 struct Utf8RangeSet {
-  static constexpr size_t MAX_RANGES = 256;
+  static constexpr size_t MAX_RANGES = 1024;
   cpp::unique_ptr<Utf8Range[]> data;
   size_t len = 0;
   size_t cap = 0;
 
   bool push(char32_t lo, char32_t hi) {
-    if (len >= MAX_RANGES)
-      return false;
+    if (len >= MAX_RANGES) {
+      sort_and_merge();
+      if (len >= MAX_RANGES)
+        return false;
+    }
     if (len == cap) {
       size_t new_cap = cap == 0 ? 8 : cap * 2;
       if (new_cap > MAX_RANGES)
@@ -151,17 +166,14 @@ struct Utf8RangeSet {
 };
 
 // Parses a single bracket range endpoint (collating symbol, valid multi-byte
-// UTF-8 code point, or fallback single raw byte).
-ErrorOr<BracketElem> parse_bracket_elem_cp(cpp::string_view &rem) {
+// UTF-8 code point when utf8_mode is enabled, or single raw byte).
+ErrorOr<BracketElem> parse_bracket_elem_cp(cpp::string_view &rem,
+                                           bool utf8_mode) {
   LIBC_ASSERT(!rem.empty());
-  if (rem.starts_with("[.")) {
-    ErrorOr<uint8_t> c = parse_coll_elem(rem);
-    if (!c.has_value())
-      return Error(c.error());
-    return BracketElem{static_cast<char32_t>(*c), false};
-  }
+  if (rem.starts_with("[."))
+    return parse_coll_elem(rem, utf8_mode);
   const uint8_t first = static_cast<uint8_t>(rem.front());
-  if (first >= 0x80) {
+  if (utf8_mode && first >= 0x80) {
     char32_t cp = 0;
     size_t len = 0;
     if (decode_utf8_prefix(rem, cp, len) && len >= 2) {
@@ -192,10 +204,35 @@ ErrorOr<ParsedNode> merge_bracket_alt(ParsedNode acc, ParsedNode branch,
   return ParsedNode{*eid, sid};
 }
 
-// Parses a POSIX bracket expression [...], lowering multi-byte UTF-8 items and
-// ranges into byte-level tries while keeping pure 8-bit brackets zero-overhead.
-ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
-                                       ExprPool &pool, SubmatchTree *submatch) {
+// Emits a UTF-8 code-point class matching any ASCII byte in ascii_bs (bits
+// 0x00..0x7F) or any valid multi-byte UTF-8 code point in [U+0080, U+10FFFF].
+ErrorOr<ParsedNode> emit_utf8_any_with_ascii(const ByteSet &ascii_bs,
+                                             ExprPool &pool,
+                                             SubmatchTree *submatch) {
+  ParsedNode acc{EMPTY_SET_ID, INVALID_SUBMATCH_ID};
+  if (!(ascii_bs == ByteSet{})) {
+    ErrorOr<ParsedNode> ascii =
+        wrap_leaf(pool.make_byte_set(ascii_bs), pool, submatch);
+    if (!ascii.has_value())
+      return ascii;
+    acc = *ascii;
+  }
+  SubmatchId sub_id = INVALID_SUBMATCH_ID;
+  ErrorOr<ExprId> mb = compile_utf8_range(0x80, 0x10FFFF, pool, submatch,
+                                          submatch ? &sub_id : nullptr);
+  if (!mb.has_value())
+    return Error(mb.error());
+  return merge_bracket_alt(acc, ParsedNode{*mb, sub_id}, pool, submatch);
+}
+
+// Parses a POSIX bracket expression [...].  In C locale (utf8_mode == false),
+// every bracket operates purely byte-wise; in UTF-8 mode (utf8_mode == true),
+// multi-byte items and all negated brackets operate uniformly on valid UTF-8
+// code points.
+LIBC_NOINLINE ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem,
+                                                     int cflags, ExprPool &pool,
+                                                     SubmatchTree *submatch,
+                                                     bool utf8_mode) {
   bool negate = false;
   if (rem.starts_with('^')) {
     negate = true;
@@ -219,7 +256,7 @@ ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
         }
       }
 
-      if (utf8_ranges.len == 0) {
+      if (!utf8_mode || (!negate && utf8_ranges.len == 0)) {
         if (negate) {
           bs.flip();
           if (cflags & REG_NEWLINE)
@@ -230,14 +267,18 @@ ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
 
       ParsedNode acc{EMPTY_SET_ID, INVALID_SUBMATCH_ID};
       if (negate) {
+        // In UTF-8 mode, reject invalid raw high bytes inside a negated bracket
+        // rather than silently dropping them when complementing code points.
+        for (size_t b = 0x80; b < BYTE_SET_BITS; ++b) {
+          if (bs.test(b))
+            return Error(REG_BADPAT);
+        }
         for (size_t b = 0; b < 0x80; ++b) {
           if (bs.test(b))
             bs.reset(b);
           else
             bs.set(b);
         }
-        for (size_t b = 0x80; b < BYTE_SET_BITS; ++b)
-          bs.reset(b);
         if (cflags & REG_NEWLINE)
           bs.reset('\n');
       }
@@ -323,16 +364,21 @@ ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
     }
 
     if (rem.starts_with("[=")) {
-      ErrorOr<uint8_t> eq = parse_coll_elem(rem);
+      ErrorOr<BracketElem> eq = parse_coll_elem(rem, utf8_mode);
       if (!eq.has_value())
         return Error(eq.error());
-      bs.set(*eq);
+      if (eq->is_multibyte) {
+        if (!utf8_ranges.push(eq->cp, eq->cp))
+          return Error(REG_ESPACE);
+      } else {
+        bs.set(static_cast<uint8_t>(eq->cp));
+      }
       if (rem.starts_with('-') && !rem.starts_with("-]"))
         return Error(REG_ERANGE);
       continue;
     }
 
-    ErrorOr<BracketElem> c1 = parse_bracket_elem_cp(rem);
+    ErrorOr<BracketElem> c1 = parse_bracket_elem_cp(rem, utf8_mode);
     if (!c1.has_value())
       return Error(c1.error());
 
@@ -342,7 +388,7 @@ ErrorOr<ParsedNode> parse_bracket_expr(cpp::string_view &rem, int cflags,
         return Error(REG_ERANGE);
       if (rem.starts_with("[:") || rem.starts_with("[="))
         return Error(REG_ERANGE);
-      ErrorOr<BracketElem> c2 = parse_bracket_elem_cp(rem);
+      ErrorOr<BracketElem> c2 = parse_bracket_elem_cp(rem, utf8_mode);
       if (!c2.has_value())
         return Error(c2.error());
       if (c1->is_multibyte || c2->is_multibyte) {
@@ -740,12 +786,11 @@ ErrorOr<ParsedNode> fold_alt(ParsedNodeStack<InlineCap> &alt_stack,
 }
 
 // Parses one non-group atom (ERE or BRE) from the front of rem.
-ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
-                                    bool is_ere, size_t depth,
-                                    const GroupFrame &frame,
-                                    uint16_t &closed_groups, ExprPool &pool,
-                                    SubmatchTree *submatch, bool &can_repeat,
-                                    bool &emitted_bre_bol) {
+LIBC_NOINLINE ErrorOr<ParsedNode>
+parse_leaf_atom(cpp::string_view &rem, int cflags, bool is_ere, bool utf8_mode,
+                size_t depth, const GroupFrame &frame, uint16_t &closed_groups,
+                ExprPool &pool, SubmatchTree *submatch, bool &can_repeat,
+                bool &emitted_bre_bol) {
   can_repeat = true;
   emitted_bre_bol = false;
   char c = rem.front();
@@ -804,6 +849,16 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
       ByteSet bs = (esc == 'D')   ? DIGIT_CLASS_SET
                    : (esc == 'S') ? SPACE_CLASS_SET
                                   : WORD_CLASS_SET;
+      if (utf8_mode) {
+        ByteSet ascii_bs;
+        for (size_t b = 0; b < 0x80; ++b) {
+          if (!bs.test(b))
+            ascii_bs.set(b);
+        }
+        if (cflags & REG_NEWLINE)
+          ascii_bs.reset('\n');
+        return emit_utf8_any_with_ascii(ascii_bs, pool, submatch);
+      }
       bs.flip();
       if (cflags & REG_NEWLINE)
         bs.reset('\n');
@@ -825,7 +880,6 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
     case '`':
       can_repeat = false;
       return wrap_leaf(pool.make_anchor(ANCHOR_BUF_BOL), pool, submatch);
-    case 'Z':
     case 'z':
     case '\'':
       can_repeat = false;
@@ -836,6 +890,13 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
     }
   }
   case '.': {
+    if (utf8_mode) {
+      ByteSet ascii_bs;
+      ascii_bs.set_range(0, 0x7F);
+      if (cflags & REG_NEWLINE)
+        ascii_bs.reset('\n');
+      return emit_utf8_any_with_ascii(ascii_bs, pool, submatch);
+    }
     ByteSet bs;
     if (cflags & REG_NEWLINE) {
       bs.set_range(0, '\n' - 1);
@@ -856,7 +917,7 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
       can_repeat = false;
       return wrap_leaf(pool.make_anchor(ANCHOR_EOW), pool, submatch);
     }
-    return parse_bracket_expr(rem, cflags, pool, submatch);
+    return parse_bracket_expr(rem, cflags, pool, submatch, utf8_mode);
   case '^':
     if (is_ere || frame.at_branch_start) {
       can_repeat = false;
@@ -889,10 +950,11 @@ ErrorOr<ParsedNode> parse_leaf_atom(cpp::string_view &rem, int cflags,
     return wrap_leaf(emit_char_lit(static_cast<uint8_t>('{'), cflags, pool),
                      pool, submatch);
   default: {
-    // Group valid multi-byte UTF-8 code points into one quantifiable atom;
-    // invalid raw bytes >= 0x80 fall back cleanly to single-byte matching.
+    // In UTF-8 mode, group valid multi-byte UTF-8 code points into one
+    // quantifiable atom; invalid raw bytes >= 0x80 (or C locale) fall back to
+    // single-byte matching.
     const uint8_t b0 = static_cast<uint8_t>(c);
-    if (b0 >= 0x80) {
+    if (utf8_mode && b0 >= 0x80) {
       cpp::string_view full(rem.data() - 1, rem.size() + 1);
       char32_t cp = 0;
       size_t len = 0;
@@ -924,9 +986,9 @@ struct ParserScratch {
       : atom_stack(with_sub), alt_stack(with_sub) {}
 };
 
-ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
-                                    ExprPool &pool, SubmatchTree *submatch,
-                                    size_t &re_nsub) {
+LIBC_NOINLINE ErrorOr<ParsedNode>
+parse_iterative(cpp::string_view rem, int cflags, bool utf8_mode,
+                ExprPool &pool, SubmatchTree *submatch, size_t &re_nsub) {
   const bool is_ere = (cflags & REG_EXTENDED) != 0;
   auto sc_ptr = make_unique<ParserScratch>(submatch != nullptr);
   if (!sc_ptr)
@@ -942,9 +1004,9 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
     GroupFrame &cur = sc.frames.top();
 
     // Alternation separator: '|' (ERE) or '\|' (BRE GNU extension).
+    // Accept empty branches as epsilon (matching glibc, musl, RE2, and our
+    // empty-group '()' handling; POSIX leaves empty alternatives undefined).
     if (at_alt_sep(rem, is_ere)) {
-      if (cur.at_branch_start)
-        return Error(REG_BADPAT);
       ErrorOr<ParsedNode> branch =
           fold_branch(sc.atom_stack, cur.atom_base, pool, submatch);
       if (!branch.has_value())
@@ -952,8 +1014,6 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
       if (!sc.alt_stack.push(*branch))
         return Error(REG_ESPACE);
       rem.remove_prefix(is_ere ? 1 : 2);
-      if (at_branch_end(rem, is_ere, depth))
-        return Error(REG_BADPAT);
       cur.at_branch_start = true;
       cur.after_leading_bol = false;
       continue;
@@ -1038,9 +1098,9 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
     // Leaf atom + optional trailing quantifier.
     bool can_repeat = true;
     bool emitted_bre_bol = false;
-    ErrorOr<ParsedNode> atom =
-        parse_leaf_atom(rem, cflags, is_ere, depth, cur, closed_groups, pool,
-                        submatch, can_repeat, emitted_bre_bol);
+    ErrorOr<ParsedNode> atom = parse_leaf_atom(
+        rem, cflags, is_ere, utf8_mode, depth, cur, closed_groups, pool,
+        submatch, can_repeat, emitted_bre_bol);
     if (!atom.has_value())
       return atom;
 
@@ -1069,7 +1129,7 @@ ErrorOr<ParsedNode> parse_iterative(cpp::string_view rem, int cflags,
 // out_submatch.
 ErrorOr<ExprId> parse_regex(cpp::string_view pattern, int cflags,
                             ExprPool &pool, size_t *out_re_nsub,
-                            SubmatchTree *out_submatch) {
+                            SubmatchTree *out_submatch, bool utf8_mode) {
   if (cflags & REG_NOSPEC) {
     if (out_re_nsub != nullptr)
       *out_re_nsub = 0;
@@ -1093,7 +1153,7 @@ ErrorOr<ExprId> parse_regex(cpp::string_view pattern, int cflags,
 
   size_t re_nsub = 0;
   ErrorOr<ParsedNode> res =
-      parse_iterative(pattern, cflags, pool, out_submatch, re_nsub);
+      parse_iterative(pattern, cflags, utf8_mode, pool, out_submatch, re_nsub);
   if (!res.has_value())
     return Error(res.error());
   if (out_re_nsub != nullptr)
