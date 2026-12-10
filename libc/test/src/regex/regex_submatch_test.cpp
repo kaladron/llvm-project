@@ -591,6 +591,58 @@ TEST(LlvmLibcRegexSubmatchTest, HistoryCompactionHighGroupsAndRepeatClamp) {
   }
 }
 
+TEST(LlvmLibcRegexSubmatchTest, OnePassDeterministicFastPath) {
+  // Unambiguous key=value capture runs on OnePassDFA across repeated calls.
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(&preg, "^([a-z]+)=([0-9]+)$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 4; ++i) {
+      regmatch_t pm[3] = {};
+      ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "alpha=4291", 3, pm, 0), 0);
+      EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+      EXPECT_EQ(pm[0].rm_eo, regoff_t(10));
+      EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+      EXPECT_EQ(pm[1].rm_eo, regoff_t(5));
+      EXPECT_EQ(pm[2].rm_so, regoff_t(6));
+      EXPECT_EQ(pm[2].rm_eo, regoff_t(10));
+    }
+  }
+
+  // Repeated inner-group resets on OnePassDFA: last iteration 'a' must clear
+  // group 3 ('b') to {-1, -1}.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^((a)|(b))*$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 4; ++i) {
+      regmatch_t pm[4] = {};
+      ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "ababa", 4, pm, 0), 0);
+      EXPECT_EQ(pm[1].rm_so, regoff_t(4));
+      EXPECT_EQ(pm[1].rm_eo, regoff_t(5));
+      EXPECT_EQ(pm[2].rm_so, regoff_t(4));
+      EXPECT_EQ(pm[2].rm_eo, regoff_t(5));
+      EXPECT_EQ(pm[3].rm_so, regoff_t(-1));
+      EXPECT_EQ(pm[3].rm_eo, regoff_t(-1));
+    }
+  }
+
+  // Optional empty capture at end of slice ("^a(b?)$" on "a" and "ab").
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^a(b?)$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[2] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 2, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(1));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(1));
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "ab", 2, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(1));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(2));
+  }
+}
+
 #if defined(LIBC_ADD_NULL_CHECKS)
 TEST(LlvmLibcRegexSubmatchTest, PmatchNullPointerCrash) {
   regex_t preg{};

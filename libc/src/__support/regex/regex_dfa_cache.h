@@ -40,6 +40,7 @@ namespace regex {
 /// and whose high 3 bits encode MATCH_BIT, DEAD_BIT, and SELF_LOOP_ACCEL_BIT.
 class DFACache {
 public:
+  using CellType = uint16_t;
   static constexpr size_t ALPHABET_SIZE = 256;
   static constexpr size_t INITIAL_DFA_STATES = 16;
   static constexpr size_t MAX_DFA_STATES = 512;
@@ -216,16 +217,19 @@ public:
   DFACache &operator=(DFACache &&) = delete;
 
   /// Computes byte equivalence classes from immutable Gen-0 AST and allocates
-  /// the initial compact transition table.
-  [[nodiscard]] bool init(const ExprPool &pool, int cflags) {
+  /// the initial compact transition table.  max_cells bounds total transition
+  /// cells (clamped to MAX_TRANSITION_CELLS for uint16_t cells).
+  [[nodiscard]] bool init(const ExprPool &pool, int cflags,
+                          size_t max_cells = MAX_TRANSITION_CELLS) {
     if (initialized)
       return true;
     if (!pool.is_frozen())
       return false;
     compute_byte_classes(pool, cflags);
     LIBC_ASSERT(num_classes >= 1 && num_classes <= ALPHABET_SIZE);
+    const size_t cell_budget = cpp::min<size_t>(max_cells, MAX_TRANSITION_CELLS);
     max_states = static_cast<uint16_t>(
-        cpp::min<size_t>(MAX_DFA_STATES, MAX_TRANSITION_CELLS / num_classes));
+        cpp::min<size_t>(MAX_DFA_STATES, cell_budget / num_classes));
     if (max_states < 2)
       return false;
     const uint16_t init_cap =

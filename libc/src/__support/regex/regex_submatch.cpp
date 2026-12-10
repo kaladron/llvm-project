@@ -19,6 +19,8 @@
 #include "hdr/types/regoff_t.h"
 #include "hdr/types/size_t.h"
 #include "src/__support/CPP/algorithm.h"
+#include "src/__support/CPP/array.h"
+#include "src/__support/CPP/bit.h"
 #include "src/__support/CPP/limits.h"
 #include "src/__support/CPP/span.h"
 #include "src/__support/CPP/string_view.h"
@@ -2048,8 +2050,374 @@ ErrorOr<SubmatchId> SubmatchTree::make_group(uint16_t group_id,
   return add_node(n);
 }
 
+// =============================================================================
+// One-Pass Deterministic Submatch DFA Fast Path
+// =============================================================================
+
+static constexpr size_t ONE_PASS_MAX_GROUPS = 16;
+static constexpr size_t ONE_PASS_MAX_STATES = 256;
+static constexpr size_t ONE_PASS_MAX_CELLS = 4096;
+static constexpr uint16_t ONE_PASS_DEAD = 0xFFFFu;
+
+struct OnePassCell {
+  uint16_t next = ONE_PASS_DEAD;
+  uint16_t reset_mask = 0;
+  uint32_t tag_mask = 0;
+};
+static_assert(sizeof(OnePassCell) == 8);
+
+struct OnePassMatch {
+  uint16_t reset_mask = 0;
+  uint16_t valid = 0;
+  uint32_t tag_mask = 0;
+};
+static_assert(sizeof(OnePassMatch) == 8);
+
+struct OnePassDFA {
+  cpp::array<uint8_t, 256> bytemap{};
+  cpp::unique_ptr<OnePassCell[]> table;
+  cpp::unique_ptr<OnePassMatch[]> match_ops;
+  uint16_t num_states = 0;
+  uint16_t num_classes = 0;
+};
+
+LIBC_NOINLINE void refine_onepass_bytemap(const ByteSet &bs,
+                                          cpp::array<uint8_t, 256> &bytemap,
+                                          uint16_t &num_classes) {
+  if (num_classes >= 256)
+    return;
+  ByteSet has_in;
+  ByteSet has_out;
+  for (size_t b = 0; b < 256; ++b) {
+    if (bs.test(b))
+      has_in.set(bytemap[b]);
+    else
+      has_out.set(bytemap[b]);
+  }
+  const uint16_t old_n = num_classes;
+  for (uint16_t c = 0; c < old_n; ++c) {
+    if (has_in.test(c) && has_out.test(c)) {
+      const uint8_t new_c = static_cast<uint8_t>(num_classes);
+      ++num_classes;
+      for (size_t b = 0; b < 256; ++b) {
+        if (bytemap[b] == c && bs.test(b))
+          bytemap[b] = new_c;
+      }
+    }
+  }
+}
+
+bool is_unconditional_match_suffix(const SubmatchNFA &nfa, uint32_t start_id) {
+  uint32_t cur = start_id;
+  for (size_t steps = 0; steps <= nfa.states.len && cur < nfa.states.len;
+       ++steps) {
+    const NfaState &st = nfa.states[cur];
+    switch (st.op) {
+    case NfaOp::Match:
+      return true;
+    case NfaOp::Jump:
+    case NfaOp::TagOpen:
+    case NfaOp::TagClose:
+    case NfaOp::ResetGroups:
+    case NfaOp::IterEnter:
+    case NfaOp::IterExit:
+    case NfaOp::Anchor:
+      cur = st.out1;
+      break;
+    case NfaOp::Dead:
+    case NfaOp::Literal:
+    case NfaOp::ByteSet:
+    case NfaOp::Split:
+      return false;
+    }
+  }
+  return false;
+}
+
+struct OnePassDfsFrame {
+  uint32_t id;
+  uint16_t reset_mask;
+  uint32_t tag_mask;
+  bool branched;
+};
+
+LIBC_NOINLINE uint16_t compute_onepass_classes(
+    const SubmatchNFA &nfa, const SubmatchTree &tree,
+    cpp::array<uint8_t, 256> &bytemap) {
+  for (size_t b = 0; b < 256; ++b)
+    bytemap[b] = 0;
+  uint16_t num_classes = 1;
+  for (size_t i = 0; i < nfa.states.len; ++i) {
+    const NfaState &st = nfa.states[i];
+    if (st.op == NfaOp::Literal) {
+      ByteSet bs;
+      bs.set(static_cast<uint8_t>(st.val));
+      bs.set(st.aux);
+      refine_onepass_bytemap(bs, bytemap, num_classes);
+    } else if (st.op == NfaOp::ByteSet) {
+      refine_onepass_bytemap(tree.get_byte_set(st.val), bytemap, num_classes);
+    }
+  }
+  return num_classes;
+}
+
+LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
+                                       const SubmatchTree &tree,
+                                       OnePassDFA &out) {
+  const size_t nfa_n = nfa.states.len;
+  if (nfa_n == 0 || nfa.start >= nfa_n || tree.num_groups() == 0 ||
+      tree.num_groups() > ONE_PASS_MAX_GROUPS)
+    return false;
+
+  const uint16_t num_classes =
+      compute_onepass_classes(nfa, tree, out.bytemap);
+  const size_t max_states = cpp::min<size_t>(
+      nfa_n, cpp::min<size_t>(ONE_PASS_MAX_STATES,
+                              ONE_PASS_MAX_CELLS / num_classes));
+  if (max_states < 2)
+    return false;
+
+  auto nfa_to_op = make_unique_for_overwrite<uint16_t[]>(nfa_n);
+  if (!nfa_to_op)
+    return false;
+  auto visited = make_unique_for_overwrite<uint8_t[]>(nfa_n);
+  if (!visited)
+    return false;
+  auto entries = make_unique_for_overwrite<uint32_t[]>(max_states);
+  if (!entries)
+    return false;
+  auto table_buf = make_unique<OnePassCell[]>(max_states * num_classes);
+  if (!table_buf)
+    return false;
+  auto match_buf = make_unique<OnePassMatch[]>(max_states);
+  if (!match_buf)
+    return false;
+
+  for (size_t i = 0; i < nfa_n; ++i)
+    nfa_to_op[i] = ONE_PASS_DEAD;
+
+  auto get_or_add_state = [&](uint32_t nfa_id, uint16_t &num_st) -> uint16_t {
+    if (nfa_id >= nfa_n)
+      return ONE_PASS_DEAD;
+    if (nfa_to_op[nfa_id] != ONE_PASS_DEAD)
+      return nfa_to_op[nfa_id];
+    if (num_st >= max_states)
+      return ONE_PASS_DEAD;
+    const uint16_t sid = num_st;
+    ++num_st;
+    nfa_to_op[nfa_id] = sid;
+    entries[sid] = nfa_id;
+    return sid;
+  };
+
+  uint16_t num_st = 0;
+  if (get_or_add_state(nfa.start, num_st) == ONE_PASS_DEAD)
+    return false;
+
+  BoundedVec<OnePassDfsFrame> stk;
+  for (uint16_t s = 0; s < num_st; ++s) {
+    for (size_t i = 0; i < nfa_n; ++i)
+      visited[i] = 0;
+    stk.clear();
+    if (!stk.push({entries[s], 0, 0, false}, MAX_NFA_STATES * 2))
+      return false;
+
+    while (!stk.empty()) {
+      const OnePassDfsFrame f = stk.pop();
+      if (f.id >= nfa_n)
+        return false;
+      if (visited[f.id] != 0)
+        return false; // Epsilon cycle or diamond ambiguity: not one-pass.
+      visited[f.id] = 1;
+
+      const NfaState &st = nfa.states[f.id];
+      switch (st.op) {
+      case NfaOp::Dead:
+        break;
+      case NfaOp::Match:
+        if (match_buf[s].valid != 0)
+          return false;
+        match_buf[s] = {f.reset_mask, 1, f.tag_mask};
+        break;
+      case NfaOp::Jump:
+      case NfaOp::IterEnter:
+      case NfaOp::IterExit:
+        if (!stk.push({st.out1, f.reset_mask, f.tag_mask, f.branched},
+                      MAX_NFA_STATES * 2))
+          return false;
+        break;
+      case NfaOp::Anchor:
+        if (!((entries[s] == nfa.start && !f.branched) ||
+              is_unconditional_match_suffix(nfa, st.out1)))
+          return false;
+        if (!stk.push({st.out1, f.reset_mask, f.tag_mask, f.branched},
+                      MAX_NFA_STATES * 2))
+          return false;
+        break;
+      case NfaOp::Split:
+        if (!stk.push({st.out2, f.reset_mask, f.tag_mask, true},
+                      MAX_NFA_STATES * 2) ||
+            !stk.push({st.out1, f.reset_mask, f.tag_mask, true},
+                      MAX_NFA_STATES * 2))
+          return false;
+        break;
+      case NfaOp::TagOpen: {
+        const uint16_t g = static_cast<uint16_t>(st.val & 0xFFFFu);
+        uint16_t rm = f.reset_mask;
+        uint32_t tm = f.tag_mask;
+        if (g >= 1 && g <= ONE_PASS_MAX_GROUPS) {
+          const uint32_t open_bit = 1u << ((g - 1) * 2);
+          const uint32_t close_bit = 1u << ((g - 1) * 2 + 1);
+          rm = static_cast<uint16_t>(rm | (1u << (g - 1)));
+          tm = (tm & ~close_bit) | open_bit;
+        }
+        if (!stk.push({st.out1, rm, tm, f.branched}, MAX_NFA_STATES * 2))
+          return false;
+        break;
+      }
+      case NfaOp::TagClose: {
+        const uint16_t g = static_cast<uint16_t>(st.val & 0xFFFFu);
+        uint32_t tm = f.tag_mask;
+        if (g >= 1 && g <= ONE_PASS_MAX_GROUPS)
+          tm |= 1u << ((g - 1) * 2 + 1);
+        if (!stk.push({st.out1, f.reset_mask, tm, f.branched},
+                      MAX_NFA_STATES * 2))
+          return false;
+        break;
+      }
+      case NfaOp::ResetGroups: {
+        const uint16_t lo = static_cast<uint16_t>(st.val & 0xFFFFu);
+        const uint16_t hi = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
+        uint16_t rm = f.reset_mask;
+        uint32_t tm = f.tag_mask;
+        for (uint16_t g = lo; g <= hi && g <= ONE_PASS_MAX_GROUPS; ++g) {
+          if (g >= 1) {
+            rm = static_cast<uint16_t>(rm | (1u << (g - 1)));
+            tm &= ~(3u << ((g - 1) * 2));
+          }
+        }
+        if (!stk.push({st.out1, rm, tm, f.branched}, MAX_NFA_STATES * 2))
+          return false;
+        break;
+      }
+      case NfaOp::Literal:
+      case NfaOp::ByteSet: {
+        const uint16_t dst = get_or_add_state(st.out1, num_st);
+        if (dst == ONE_PASS_DEAD)
+          return false;
+        // Mark which equivalence classes match this consuming state.
+        ByteSet matched_cls;
+        if (st.op == NfaOp::Literal) {
+          matched_cls.set(out.bytemap[static_cast<uint8_t>(st.val)]);
+          matched_cls.set(out.bytemap[st.aux]);
+        } else {
+          const ByteSet &bs = tree.get_byte_set(st.val);
+          for (size_t b = 0; b < 256; ++b)
+            if (bs.test(b))
+              matched_cls.set(out.bytemap[b]);
+        }
+        const size_t row_off = static_cast<size_t>(s) * num_classes;
+        for (uint16_t cls = 0; cls < num_classes; ++cls) {
+          if (!matched_cls.test(cls))
+            continue;
+          if (table_buf[row_off + cls].next != ONE_PASS_DEAD)
+            return false; // Ambiguous transition on class cls: not one-pass.
+          table_buf[row_off + cls] = {dst, f.reset_mask, f.tag_mask};
+        }
+        break;
+      }
+      }
+    }
+  }
+
+  // Shrink final tables to exact num_st rows so idle memory stays minimal.
+  auto compact_table =
+      make_unique_for_overwrite<OnePassCell[]>(static_cast<size_t>(num_st) *
+                                               num_classes);
+  if (!compact_table)
+    return false;
+  auto compact_match = make_unique_for_overwrite<OnePassMatch[]>(num_st);
+  if (!compact_match)
+    return false;
+  const size_t used_cells = static_cast<size_t>(num_st) * num_classes;
+  for (size_t i = 0; i < used_cells; ++i)
+    compact_table[i] = table_buf[i];
+  for (uint16_t i = 0; i < num_st; ++i)
+    compact_match[i] = match_buf[i];
+
+  out.table = compact_table.take_unique();
+  out.match_ops = compact_match.take_unique();
+  out.num_states = num_st;
+  out.num_classes = num_classes;
+  return true;
+}
+
+LIBC_INLINE void apply_onepass_ops(uint16_t reset_mask, uint32_t tag_mask,
+                                   regoff_t pos, size_t tracked_groups,
+                                   cpp::span<regmatch_t> pmatch) {
+  if (LIBC_LIKELY(reset_mask == 0 && tag_mask == 0))
+    return;
+  uint16_t r = reset_mask;
+  while (r != 0) {
+    const size_t g = static_cast<size_t>(cpp::countr_zero(r)) + 1;
+    if (g <= tracked_groups) {
+      pmatch[g].rm_so = -1;
+      pmatch[g].rm_eo = -1;
+    }
+    r = static_cast<uint16_t>(r & (r - 1));
+  }
+  uint32_t t = tag_mask;
+  while (t != 0) {
+    const unsigned bit = static_cast<unsigned>(cpp::countr_zero(t));
+    const size_t g = static_cast<size_t>(bit >> 1) + 1;
+    if (g <= tracked_groups) {
+      if ((bit & 1u) == 0)
+        pmatch[g].rm_so = pos;
+      else
+        pmatch[g].rm_eo = pos;
+    }
+    t &= (t - 1);
+  }
+}
+
+LIBC_NOINLINE bool run_onepass(const OnePassDFA &op, const SubmatchTree &tree,
+                               cpp::string_view input, MatchSpan span,
+                               regoff_t base_offset,
+                               cpp::span<regmatch_t> pmatch) {
+  const size_t span_len = span.end - span.start;
+  const size_t tracked_groups = cpp::min(pmatch.size() - 1, tree.num_groups());
+  uint16_t cur = 0;
+  for (size_t i = 0; i < span_len; ++i) {
+    const uint8_t c = static_cast<uint8_t>(input[span.start + i]);
+    const OnePassCell cell =
+        op.table[static_cast<size_t>(cur) * op.num_classes + op.bytemap[c]];
+    if (LIBC_UNLIKELY(cell.next == ONE_PASS_DEAD))
+      return false;
+    apply_onepass_ops(cell.reset_mask, cell.tag_mask,
+                      base_offset + static_cast<regoff_t>(span.start + i),
+                      tracked_groups, pmatch);
+    cur = cell.next;
+  }
+  const OnePassMatch m = op.match_ops[cur];
+  if (LIBC_UNLIKELY(m.valid == 0))
+    return false;
+  apply_onepass_ops(m.reset_mask, m.tag_mask,
+                    base_offset + static_cast<regoff_t>(span.end),
+                    tracked_groups, pmatch);
+  // Clear any partially opened group whose close tag was not reached.
+  for (size_t g = 1; g <= tracked_groups; ++g) {
+    if (pmatch[g].rm_so < 0 || pmatch[g].rm_eo < pmatch[g].rm_so) {
+      pmatch[g].rm_so = -1;
+      pmatch[g].rm_eo = -1;
+    }
+  }
+  return true;
+}
+
 struct CachedSubmatchNFA {
   SubmatchNFA nfa;
+  OnePassDFA onepass;
+  bool has_onepass = false;
 };
 
 SubmatchTree::~SubmatchTree() { destroy_cached_submatch_nfa(cached_nfa); }
@@ -2074,6 +2442,8 @@ CachedSubmatchNFA *compile_cached_submatch_nfa(const SubmatchTree &tree) {
   if (!compile_submatch_nfa(tree, ranks.get(),
                             cpp::numeric_limits<size_t>::max(), cached->nfa))
     return nullptr;
+  cached->has_onepass =
+      try_compile_onepass(cached->nfa, tree, cached->onepass);
   return cached.release();
 }
 
@@ -2091,9 +2461,14 @@ MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
   if (tree.get(tree.root()).fixed_len != VARIABLE_LEN)
     return extract_fixed_submatches(tree, span, base_offset, pmatch);
 
-  if (cached_nfa != nullptr)
+  if (cached_nfa != nullptr) {
+    if (cached_nfa->has_onepass &&
+        run_onepass(cached_nfa->onepass, tree, input, span, base_offset,
+                    pmatch))
+      return MatchResult::Match;
     return run_submatch_nfa(cached_nfa->nfa, tree, input, span, base_offset,
                             cflags, eflags, pmatch);
+  }
 
   cpp::unique_ptr<uint16_t[]> ranks;
   if (!assign_preorder_ranks(tree, ranks))
