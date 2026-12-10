@@ -22,6 +22,7 @@
 #include "src/__support/CPP/array.h"
 #include "src/__support/CPP/bit.h"
 #include "src/__support/CPP/limits.h"
+#include "src/__support/CPP/new.h"
 #include "src/__support/CPP/span.h"
 #include "src/__support/CPP/string_view.h"
 #include "src/__support/CPP/unique_ptr.h"
@@ -31,6 +32,7 @@
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
+#include "src/__support/macros/optimization.h"
 #include "src/__support/math_extras.h"
 #include "src/__support/regex/regex_ast.h"
 #include "src/__support/regex/regex_expr_pool.h"
@@ -2054,6 +2056,8 @@ ErrorOr<SubmatchId> SubmatchTree::make_group(uint16_t group_id,
 // One-Pass Deterministic Submatch DFA Fast Path
 // =============================================================================
 
+namespace {
+
 static constexpr size_t ONE_PASS_MAX_GROUPS = 16;
 static constexpr size_t ONE_PASS_MAX_STATES = 256;
 static constexpr size_t ONE_PASS_MAX_CELLS = 4096;
@@ -2119,8 +2123,6 @@ bool is_unconditional_match_suffix(const SubmatchNFA &nfa, uint32_t start_id) {
     case NfaOp::TagOpen:
     case NfaOp::TagClose:
     case NfaOp::ResetGroups:
-    case NfaOp::IterEnter:
-    case NfaOp::IterExit:
     case NfaOp::Anchor:
       cur = st.out1;
       break;
@@ -2128,6 +2130,8 @@ bool is_unconditional_match_suffix(const SubmatchNFA &nfa, uint32_t start_id) {
     case NfaOp::Literal:
     case NfaOp::ByteSet:
     case NfaOp::Split:
+    case NfaOp::IterEnter:
+    case NfaOp::IterExit:
       return false;
     }
   }
@@ -2240,12 +2244,15 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
         match_buf[s] = {f.reset_mask, 1, f.tag_mask};
         break;
       case NfaOp::Jump:
-      case NfaOp::IterEnter:
-      case NfaOp::IterExit:
         if (!stk.push({st.out1, f.reset_mask, f.tag_mask, f.branched},
                       MAX_NFA_STATES * 2))
           return false;
         break;
+      case NfaOp::IterEnter:
+      case NfaOp::IterExit:
+        // Nullable-body repetition empty-iteration suppression requires dynamic
+        // history tracking; fall back to run_submatch_nfa().
+        return false;
       case NfaOp::Anchor:
         if (!((entries[s] == nfa.start && !f.branched) ||
               is_unconditional_match_suffix(nfa, st.out1)))
@@ -2263,6 +2270,7 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
         break;
       case NfaOp::TagOpen: {
         const uint16_t g = static_cast<uint16_t>(st.val & 0xFFFFu);
+        const uint16_t g_last = static_cast<uint16_t>((st.val >> 16) & 0xFFFFu);
         uint16_t rm = f.reset_mask;
         uint32_t tm = f.tag_mask;
         if (g >= 1 && g <= ONE_PASS_MAX_GROUPS) {
@@ -2270,6 +2278,11 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
           const uint32_t close_bit = 1u << ((g - 1) * 2 + 1);
           rm = static_cast<uint16_t>(rm | (1u << (g - 1)));
           tm = (tm & ~close_bit) | open_bit;
+          for (uint16_t inner = static_cast<uint16_t>(g + 1);
+               inner <= g_last && inner <= ONE_PASS_MAX_GROUPS; ++inner) {
+            rm = static_cast<uint16_t>(rm | (1u << (inner - 1)));
+            tm &= ~(3u << ((inner - 1) * 2));
+          }
         }
         if (!stk.push({st.out1, rm, tm, f.branched}, MAX_NFA_STATES * 2))
           return false;
@@ -2386,6 +2399,10 @@ LIBC_NOINLINE bool run_onepass(const OnePassDFA &op, const SubmatchTree &tree,
                                cpp::span<regmatch_t> pmatch) {
   const size_t span_len = span.end - span.start;
   const size_t tracked_groups = cpp::min(pmatch.size() - 1, tree.num_groups());
+  for (size_t g = 1; g <= tracked_groups; ++g) {
+    pmatch[g].rm_so = -1;
+    pmatch[g].rm_eo = -1;
+  }
   uint16_t cur = 0;
   for (size_t i = 0; i < span_len; ++i) {
     const uint8_t c = static_cast<uint8_t>(input[span.start + i]);
@@ -2413,6 +2430,8 @@ LIBC_NOINLINE bool run_onepass(const OnePassDFA &op, const SubmatchTree &tree,
   }
   return true;
 }
+
+} // namespace
 
 struct CachedSubmatchNFA {
   SubmatchNFA nfa;

@@ -109,7 +109,10 @@ class SubmatchTree {
   SubmatchId root_id = INVALID_SUBMATCH_ID;
   size_t nsub = 0;
   // Lazily compiled span-independent NFA cached on first subgroup regexec
-  // (mutated only under RegexInternal::lock, then read lock-free).
+  // (pointer read/written under RegexInternal::lock; immutable pointee read
+  // lock-free).  A single failed compilation attempt (uncacheable pattern or
+  // transient OOM) sets nfa_cache_attempted so subsequent calls fall back
+  // directly to span-clamped temporary compilation without retrying.
   CachedSubmatchNFA *cached_nfa = nullptr;
   bool nfa_cache_attempted = false;
 

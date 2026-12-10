@@ -79,7 +79,7 @@ private:
 
   cpp::array<uint8_t, ALPHABET_SIZE> bytemap{};
   cpp::unique_ptr<StateDesc[]> states;
-  cpp::unique_ptr<uint16_t[]> transitions;
+  cpp::unique_ptr<CellType[]> transitions;
   cpp::unique_ptr<uint16_t[]> state_ht;
   uint32_t gen = 1;
   uint16_t num_classes = 0;
@@ -177,7 +177,7 @@ private:
     auto new_states = make_unique<StateDesc[]>(new_cap);
     if (!new_states)
       return false;
-    auto new_trans = make_unique<uint16_t[]>(new_cells);
+    auto new_trans = make_unique<CellType[]>(new_cells);
     if (!new_trans)
       return false;
     auto new_ht = make_unique<uint16_t[]>(new_ht_cap);

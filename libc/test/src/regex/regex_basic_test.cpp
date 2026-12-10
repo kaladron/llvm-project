@@ -721,6 +721,37 @@ TEST(LlvmLibcRegexTest, AnchoredWarmDfaAndCachedSubmatch) {
     }
   }
 
+  // Additional try_match_warm() anchor edge cases: REG_NEWLINE, ^ inside
+  // alternation, $-only, BOL-nullable on non-empty input, and SELF_LOOP_ACCEL
+  // after BOL.
+  {
+    auto check_warm = [](const char *pat, int cflags, const char *str,
+                         int eflags, int expected) {
+      regex_t preg{};
+      ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, cflags), 0);
+      scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+      for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, str, 0, nullptr, eflags),
+                  expected);
+    };
+    const int ns = REG_EXTENDED | REG_NOSUB;
+    check_warm("^foo$", ns | REG_NEWLINE, "a\nfoo\nb", 0, 0);
+    check_warm("^foo$", ns, "a\nfoo\nb", 0, REG_NOMATCH);
+    check_warm("^a|b", ns, "xb", 0, 0);
+    check_warm("a|^b", ns, "b", REG_NOTBOL, REG_NOMATCH);
+    check_warm("^a|$", ns, "xyz", 0, 0);
+    check_warm("^a|$", ns, "xyz", REG_NOTEOL, REG_NOMATCH);
+    check_warm("foo$", ns, "xxfoo", 0, 0);
+    check_warm("foo$", ns, "xxfoo", REG_NOTEOL, REG_NOMATCH);
+    check_warm("^$", ns, "", 0, 0);
+    check_warm("^$", ns, "", REG_NOTEOL, REG_NOMATCH);
+    check_warm("^a?", ns, "xyz", 0, 0);
+    check_warm("^[^x]*$", ns, "abcdef", 0, 0);
+    check_warm("^[^x]*$", ns, "abcxdef", 0, REG_NOMATCH);
+    check_warm("^foo:[^:]*:bar$", ns, "foo:zzzzzzzz:bar", 0, 0);
+    check_warm("^foo:[^:]*:bar$", ns, "foo:zzzzzzzz:barx", 0, REG_NOMATCH);
+  }
+
   // Bounded a{255} fits in DFACache (MAX_DFA_STATES = 512) without thrashing.
   {
     regex_t preg{};

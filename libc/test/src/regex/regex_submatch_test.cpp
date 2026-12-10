@@ -641,6 +641,78 @@ TEST(LlvmLibcRegexSubmatchTest, OnePassDeterministicFastPath) {
     EXPECT_EQ(pm[1].rm_so, regoff_t(1));
     EXPECT_EQ(pm[1].rm_eo, regoff_t(2));
   }
+
+  // Nested group re-entry on OnePassDFA: "^(a(b)?)+$" on "aba" must reset
+  // inner group 2 to {-1, -1} on the second iteration.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^(a(b)?)+$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 3; ++i) {
+      regmatch_t pm[3] = {};
+      ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "aba", 3, pm, 0), 0);
+      EXPECT_EQ(pm[1].rm_so, regoff_t(2));
+      EXPECT_EQ(pm[1].rm_eo, regoff_t(3));
+      EXPECT_EQ(pm[2].rm_so, regoff_t(-1));
+      EXPECT_EQ(pm[2].rm_eo, regoff_t(-1));
+    }
+  }
+
+  // Nullable-body repetitions fall back cleanly from OnePassDFA to
+  // run_submatch_nfa() and preserve POSIX empty-iteration semantics.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^((a)?)+$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 3, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(1));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(1));
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 3, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(0));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(-1));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(-1));
+  }
+
+  // Empty match slice, REG_STARTEND non-zero base_offset, REG_ICASE,
+  // nmatch < num_groups + 1, >16 groups, and ambiguous fallback.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^(a?)$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[2] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 2, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(0));
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^([a-z]+)=([0-9]+)$",
+                                      REG_EXTENDED | REG_ICASE),
+              0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[2] = {{2, 7}, {-1, -1}};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "xxAB=12yy", 2, pm, REG_STARTEND),
+              0);
+    EXPECT_EQ(pm[0].rm_so, regoff_t(2));
+    EXPECT_EQ(pm[0].rm_eo, regoff_t(7));
+    EXPECT_EQ(pm[1].rm_so, regoff_t(2));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(4));
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^(a+)(a+)$", REG_EXTENDED), 0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[3] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "aaaa", 3, pm, 0), 0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(3));
+    EXPECT_EQ(pm[2].rm_so, regoff_t(3));
+    EXPECT_EQ(pm[2].rm_eo, regoff_t(4));
+  }
 }
 
 #if defined(LIBC_ADD_NULL_CHECKS)

@@ -1050,10 +1050,11 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
     }
     if (hit) {
       if (can_cache_boundary && mc.dfa_cache->generation() == gen_before) {
-        ExprId next_cached = EMPTY_SET_ID;
-        if (make_alt_with_flush(mc, pattern, d, next_cached) ==
-            FastMatchStatus::Match)
-          record_basic_anchor_transition(mc, pattern, prev_state, next_cached,
+        // Use non-flushing make_alt() so a pool limit here never resets Gen-1
+        // and invalidates out.active_state (d).
+        ErrorOr<ExprId> next_cached = mc.pool.make_alt(pattern, d);
+        if (next_cached.has_value())
+          record_basic_anchor_transition(mc, pattern, prev_state, *next_cached,
                                          step_c, step_ctx, gen_before);
       }
       out.status = FastMatchStatus::Match;
