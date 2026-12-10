@@ -794,7 +794,8 @@ void record_basic_anchor_transition(MatchCtx &mc, ExprId pattern,
   if (!mc.dfa_cache || !mc.dfa_cache->is_initialized() ||
       mc.dfa_cache->generation() != gen_before)
     return;
-  const uint8_t basic_ctx = step_ctx & BASIC_ANCHORS_MASK;
+  const uint8_t basic_ctx =
+      step_ctx & mc.dfa_cache->anchor_mask() & BASIC_ANCHORS_MASK;
   DFACache::Mode from_mode;
   if (basic_ctx == ANCHOR_BOL)
     from_mode = DFACache::Mode::UnanchoredFwdBol;
