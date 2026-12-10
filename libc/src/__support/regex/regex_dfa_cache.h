@@ -42,7 +42,7 @@ class DFACache {
 public:
   static constexpr size_t ALPHABET_SIZE = 256;
   static constexpr size_t INITIAL_DFA_STATES = 16;
-  static constexpr size_t MAX_DFA_STATES = 256;
+  static constexpr size_t MAX_DFA_STATES = 512;
   static constexpr size_t MAX_TRANSITION_CELLS = 8192; // 16 KiB of uint16_t
 
   static constexpr uint16_t UNCOMPUTED = 0;
@@ -57,11 +57,13 @@ public:
     Anchored = 0,
     UnanchoredFwd = 1,
     UnanchoredRev = 2,
+    UnanchoredFwdBol = 3,
   };
 
 private:
   static constexpr uint8_t FLAG_UNIVERSAL_STAR = 1u << 0;
   static constexpr uint8_t FLAG_ACCEL_SINGLE_BYTE = 1u << 1;
+  static constexpr uint8_t FLAG_EOL_NULLABLE = 1u << 2;
 
   struct StateDesc {
     ExprId expr = INVALID_EXPR_ID;
@@ -281,7 +283,7 @@ public:
   /// if table growth fails under OOM.
   uint16_t insert(ExprId expr, Mode mode, bool is_match, bool is_dead,
                   bool is_univ_star = false, bool is_single_byte_accel = false,
-                  uint8_t accel_byte = 0) {
+                  uint8_t accel_byte = 0, bool is_eol_null = false) {
     LIBC_ASSERT(initialized);
     const uint16_t existing = lookup(expr, mode);
     if (existing != UNCOMPUTED)
@@ -305,7 +307,8 @@ public:
     if (is_dead)
       tagged |= DEAD_BIT;
     const bool enable_accel = is_single_byte_accel && !is_match && !is_dead &&
-                              mode != Mode::UnanchoredRev;
+                              mode != Mode::UnanchoredRev &&
+                              mode != Mode::UnanchoredFwdBol;
     if (enable_accel)
       tagged |= SELF_LOOP_ACCEL_BIT;
 
@@ -315,7 +318,8 @@ public:
     d.filled_classes = 0;
     d.mode = static_cast<uint8_t>(mode);
     d.flags = static_cast<uint8_t>((is_univ_star ? FLAG_UNIVERSAL_STAR : 0) |
-                                   (enable_accel ? FLAG_ACCEL_SINGLE_BYTE : 0));
+                                   (enable_accel ? FLAG_ACCEL_SINGLE_BYTE : 0) |
+                                   (is_eol_null ? FLAG_EOL_NULLABLE : 0));
     d.accel_exit_byte = enable_accel ? accel_byte : 0;
 
     // Clear the newly allocated row (may hold zeros already, ensure clean).
@@ -353,7 +357,8 @@ public:
     ++d.filled_classes;
     if (d.filled_classes != num_classes ||
         (d.tagged_offset & (MATCH_BIT | DEAD_BIT | SELF_LOOP_ACCEL_BIT)) != 0 ||
-        d.mode == static_cast<uint8_t>(Mode::UnanchoredRev))
+        d.mode == static_cast<uint8_t>(Mode::UnanchoredRev) ||
+        d.mode == static_cast<uint8_t>(Mode::UnanchoredFwdBol))
       return;
     // Check if exactly one equivalence class exits from_offset, and whether
     // that class contains exactly one byte value.
@@ -414,6 +419,14 @@ public:
     const uint16_t id = static_cast<uint16_t>(offset / num_classes);
     LIBC_ASSERT(id >= 1 && id < state_count);
     return states[id].expr;
+  }
+
+  /// Returns true iff the state at offset is nullable under ANCHOR_EOL.
+  LIBC_INLINE bool is_eol_nullable_at(uint16_t offset) const {
+    LIBC_ASSERT(initialized && offset >= num_classes && offset <= OFFSET_MASK);
+    const uint16_t id = static_cast<uint16_t>(offset / num_classes);
+    LIBC_ASSERT(id >= 1 && id < state_count);
+    return (states[id].flags & FLAG_EOL_NULLABLE) != 0;
   }
 
   /// Returns true iff the state at offset is universal Star(all-256-bytes).

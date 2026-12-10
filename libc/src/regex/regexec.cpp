@@ -28,6 +28,7 @@
 #include "src/__support/regex/regex_internal.h"
 #include "src/__support/regex/regex_matcher.h"
 #include "src/__support/regex/regex_submatch.h"
+#include "src/string/string_length.h"
 
 namespace LIBC_NAMESPACE_DECL {
 
@@ -60,7 +61,7 @@ LLVM_LIBC_FUNCTION(int, regexec,
         cpp::string_view(string + base_offset,
                          static_cast<size_t>(pmatch[0].rm_eo - base_offset));
   } else {
-    input = cpp::string_view(string);
+    input = cpp::string_view(string, internal::string_length(string));
   }
 
   const bool want_pmatch = nmatch > 0 && !(internal->cflags & REG_NOSUB);
@@ -183,9 +184,36 @@ LLVM_LIBC_FUNCTION(int, regexec,
       pmatch[0].rm_so = base_offset + static_cast<regoff_t>(span.start);
       pmatch[0].rm_eo = base_offset + static_cast<regoff_t>(span.end);
       if (want_subgroups && internal->submatch) {
+        const regex::CachedSubmatchNFA *cached_nfa = nullptr;
+        const regex::SubmatchTree &stree = *internal->submatch;
+        if (stree.root() != regex::INVALID_SUBMATCH_ID &&
+            stree.get(stree.root()).fixed_len == regex::VARIABLE_LEN) {
+          bool attempted = false;
+          {
+            regex::RegexReadGuard rguard(internal->lock);
+            cached_nfa = stree.get_cached_nfa();
+            attempted = stree.is_nfa_cache_attempted();
+          }
+          if (!attempted) {
+            regex::CachedSubmatchNFA *built =
+                regex::compile_cached_submatch_nfa(stree);
+            {
+              regex::RegexWriteGuard wguard(internal->lock);
+              if (!internal->submatch->is_nfa_cache_attempted()) {
+                internal->submatch->set_cached_nfa(built);
+                cached_nfa = built;
+                built = nullptr;
+              } else {
+                cached_nfa = internal->submatch->get_cached_nfa();
+              }
+            }
+            if (built != nullptr)
+              regex::destroy_cached_submatch_nfa(built);
+          }
+        }
         regex::MatchResult sub_res = regex::extract_submatches(
             *internal->submatch, input, span, base_offset, internal->cflags,
-            match_eflags, cpp::span<regmatch_t>(pmatch, nmatch));
+            match_eflags, cpp::span<regmatch_t>(pmatch, nmatch), cached_nfa);
         if (sub_res != regex::MatchResult::Match) {
           LIBC_ASSERT(sub_res == regex::MatchResult::OutOfMemory);
           return REG_ESPACE;

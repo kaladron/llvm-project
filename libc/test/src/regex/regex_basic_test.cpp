@@ -683,6 +683,86 @@ TEST(LlvmLibcRegexTest, GenerationalFlushAndAntimirovFallback) {
   }
 }
 
+TEST(LlvmLibcRegexTest, AnchoredWarmDfaAndCachedSubmatch) {
+  // Basic ^/$ anchored patterns must stay exact across repeated warm
+  // try_match_warm() calls with mixed eflags and empty inputs.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^foo$", REG_EXTENDED | REG_NOSUB),
+              0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foo", 0, nullptr, 0), 0);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foo", 0, nullptr, REG_NOTBOL),
+                REG_NOMATCH);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foo", 0, nullptr, REG_NOTEOL),
+                REG_NOMATCH);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, 0), REG_NOMATCH);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "foox", 0, nullptr, 0),
+                REG_NOMATCH);
+    }
+  }
+
+  // Nullable anchored pattern "^a?$" on empty, 1-byte, and non-matching inputs.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "^a?$", REG_EXTENDED | REG_NOSUB),
+              0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, 0), 0);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, REG_NOTBOL),
+                REG_NOMATCH);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 0, nullptr, 0), 0);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "a", 0, nullptr, REG_NOTEOL),
+                REG_NOMATCH);
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "aa", 0, nullptr, 0),
+                REG_NOMATCH);
+    }
+  }
+
+  // Bounded a{255} fits in DFACache (MAX_DFA_STATES = 512) without thrashing.
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(&preg, "^a{255}$", REG_EXTENDED | REG_NOSUB),
+        0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    char buf[260];
+    for (size_t i = 0; i < 256; ++i)
+      buf[i] = 'a';
+    buf[254] = '\0';
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, buf, 0, nullptr, 0), REG_NOMATCH);
+    buf[254] = 'a';
+    buf[255] = '\0';
+    for (int i = 0; i < 4; ++i)
+      EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, buf, 0, nullptr, 0), 0);
+    buf[255] = 'a';
+    buf[256] = '\0';
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, buf, 0, nullptr, 0), REG_NOMATCH);
+  }
+
+  // Cached SubmatchNFA returns exact POSIX leftmost-longest spans across
+  // repeated regexec calls.
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, "(wee|week)(knights|night)",
+                                      REG_EXTENDED),
+              0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    for (int i = 0; i < 4; ++i) {
+      regmatch_t pm[3]{};
+      ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "weeknights", 3, pm, 0), 0);
+      EXPECT_EQ(pm[0].rm_so, regoff_t(0));
+      EXPECT_EQ(pm[0].rm_eo, regoff_t(10));
+      EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+      EXPECT_EQ(pm[1].rm_eo, regoff_t(3));
+      EXPECT_EQ(pm[2].rm_so, regoff_t(3));
+      EXPECT_EQ(pm[2].rm_eo, regoff_t(10));
+    }
+  }
+}
+
 #if defined(LIBC_ADD_NULL_CHECKS)
 TEST(LlvmLibcRegexTest, NullPointerCrash) {
   regex_t preg{};

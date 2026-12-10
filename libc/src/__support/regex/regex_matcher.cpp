@@ -675,12 +675,15 @@ uint16_t cache_insert_state(DFACache &cache, const ExprPool &pool, ExprId expr,
       is_accel = detect_unanchored_single_byte_self_loop(
           pool, expr, unanchored_pattern, accel_byte);
   }
+  const bool is_eol_null =
+      ((cache.anchor_mask() & ~BASIC_ANCHORS_MASK) == 0) &&
+      ((pool.get(expr).nullable_mask & (1u << ANCHOR_EOL)) != 0);
   uint16_t tagged = cache.insert(expr, mode, is_match, is_dead, is_univ,
-                                 is_accel, accel_byte);
+                                 is_accel, accel_byte, is_eol_null);
   if (tagged == DFACache::UNCOMPUTED && cache.is_full()) {
     cache.flush();
     tagged = cache.insert(expr, mode, is_match, is_dead, is_univ, is_accel,
-                          accel_byte);
+                          accel_byte, is_eol_null);
   }
   return tagged;
 }
@@ -780,6 +783,36 @@ FastMatchStatus make_alt_with_flush(MatchCtx &mc, ExprId gen0_base, ExprId &rhs,
     if (st != FastMatchStatus::Match)
       return st;
   }
+}
+
+// Records a boundary transition (pos == 0 under ANCHOR_BOL or final byte under
+// ANCHOR_NONE) into DFACache so basic ^/$ anchored patterns hit try_match_warm.
+void record_basic_anchor_transition(MatchCtx &mc, ExprId pattern,
+                                    ExprId prev_state, ExprId next_state,
+                                    uint8_t c, uint8_t step_ctx,
+                                    uint32_t gen_before) {
+  if (!mc.dfa_cache || !mc.dfa_cache->is_initialized() ||
+      mc.dfa_cache->generation() != gen_before)
+    return;
+  const uint8_t basic_ctx = step_ctx & BASIC_ANCHORS_MASK;
+  DFACache::Mode from_mode;
+  if (basic_ctx == ANCHOR_BOL)
+    from_mode = DFACache::Mode::UnanchoredFwdBol;
+  else if (basic_ctx == ANCHOR_NONE)
+    from_mode = DFACache::Mode::UnanchoredFwd;
+  else
+    return;
+  const uint16_t from_tagged =
+      cache_insert_state(*mc.dfa_cache, mc.pool, prev_state, from_mode,
+                         pattern);
+  const uint16_t next_tagged =
+      cache_insert_state(*mc.dfa_cache, mc.pool, next_state,
+                         DFACache::Mode::UnanchoredFwd, pattern);
+  if (from_tagged != DFACache::UNCOMPUTED &&
+      next_tagged != DFACache::UNCOMPUTED &&
+      mc.dfa_cache->generation() == gen_before)
+    mc.dfa_cache->set_transition(from_tagged & DFACache::OFFSET_MASK, c,
+                                 next_tagged);
 }
 
 // Result of find_first_match_end().
@@ -983,9 +1016,19 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
       }
     }
 
+    const ExprId prev_state = state;
+    const uint8_t step_ctx = ctx;
+    const uint8_t step_c = static_cast<uint8_t>(mc.input[pos]);
+    const uint32_t gen_before =
+        mc.dfa_cache ? mc.dfa_cache->generation() : 0;
+    const bool can_cache_boundary =
+        mc.dfa_cache && mc.dfa_cache->is_initialized() && !*bare_null &&
+        (mc.dfa_cache->anchor_mask() & ~BASIC_ANCHORS_MASK) == 0 &&
+        (mc.cflags & REG_NEWLINE) == 0;
+
     ExprId d = EMPTY_SET_ID;
-    FastMatchStatus st = derivative_with_flush(
-        mc, state, static_cast<uint8_t>(mc.input[pos]), ctx, d);
+    FastMatchStatus st =
+        derivative_with_flush(mc, state, step_c, step_ctx, d);
     if (st != FastMatchStatus::Match) {
       out.status = st;
       return out;
@@ -1006,6 +1049,13 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
       hit = *p_null;
     }
     if (hit) {
+      if (can_cache_boundary && mc.dfa_cache->generation() == gen_before) {
+        ExprId next_cached = EMPTY_SET_ID;
+        if (make_alt_with_flush(mc, pattern, d, next_cached) ==
+            FastMatchStatus::Match)
+          record_basic_anchor_transition(mc, pattern, prev_state, next_cached,
+                                         step_c, step_ctx, gen_before);
+      }
       out.status = FastMatchStatus::Match;
       out.end_pos = pos + 1;
       out.active_state = d;
@@ -1018,6 +1068,9 @@ LIBC_NOINLINE FirstMatchEnd find_first_match_end(MatchCtx &mc, ExprId pattern,
       out.status = st;
       return out;
     }
+    if (can_cache_boundary)
+      record_basic_anchor_transition(mc, pattern, prev_state, next, step_c,
+                                     step_ctx, gen_before);
     state = next;
     st = maybe_flush_after_step(mc, state);
     if (st != FastMatchStatus::Match) {
@@ -2186,28 +2239,71 @@ ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool) {
 }
 
 cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
-                                          cpp::string_view input, int) {
+                                          cpp::string_view input, int eflags) {
   if (internal.root == EMPTY_SET_ID || internal.root == INVALID_EXPR_ID)
     return MatchResult::NoMatch;
   if (internal.has_prefix_byte &&
       skip_to_byte(input, 0, input.size(), internal.prefix_byte) >=
           input.size())
     return MatchResult::NoMatch;
-  if (!internal.dfa_cache || !internal.dfa_cache->is_initialized() ||
-      internal.dfa_cache->anchor_mask() != 0)
+  if (!internal.dfa_cache || !internal.dfa_cache->is_initialized())
     return cpp::nullopt;
-  if (internal.pool.get_base(internal.root).nullable_mask != NULLABLE_NEVER)
+  const uint8_t ua = internal.dfa_cache->anchor_mask();
+  if ((ua & ~BASIC_ANCHORS_MASK) != 0 ||
+      (ua != 0 && (internal.cflags & REG_NEWLINE) != 0))
+    return cpp::nullopt;
+
+  const uint8_t root_mask = internal.pool.get_base(internal.root).nullable_mask;
+  if (input.empty()) {
+    const uint8_t ctx0 =
+        ctx_at(input, 0, internal.cflags, eflags) & BASIC_ANCHORS_MASK;
+    return ((root_mask >> ctx0) & 1u) != 0 ? MatchResult::Match
+                                           : MatchResult::NoMatch;
+  }
+  const uint8_t ctx0 =
+      ((ua & ANCHOR_BOL) != 0 && (eflags & REG_NOTBOL) == 0) ? ANCHOR_BOL
+                                                             : ANCHOR_NONE;
+  if (((root_mask >> ctx0) & 1u) != 0)
     return MatchResult::Match;
 
   const DFACache &cache = *internal.dfa_cache;
-  const uint16_t start_tagged =
-      cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
-  if (start_tagged == DFACache::UNCOMPUTED)
-    return cpp::nullopt;
-  const uint16_t start_off = start_tagged & DFACache::OFFSET_MASK;
-  uint16_t cur_off = start_off;
-  for (size_t pos = 0; pos < input.size();) {
-    if (cur_off == start_off && internal.has_prefix_byte) {
+  size_t pos = 0;
+  uint16_t start_off = DFACache::UNCOMPUTED;
+  uint16_t cur_off = DFACache::UNCOMPUTED;
+  if (ctx0 == ANCHOR_BOL) {
+    const uint16_t bol_tagged =
+        cache.lookup(internal.root, DFACache::Mode::UnanchoredFwdBol);
+    if (bol_tagged == DFACache::UNCOMPUTED)
+      return cpp::nullopt;
+    const uint16_t cell = cache.step(bol_tagged & DFACache::OFFSET_MASK,
+                                     static_cast<uint8_t>(input[0]));
+    if (cell == DFACache::UNCOMPUTED)
+      return cpp::nullopt;
+    if ((cell & DFACache::MATCH_BIT) != 0)
+      return MatchResult::Match;
+    cur_off = cell & DFACache::OFFSET_MASK;
+    pos = 1;
+    if ((cell & DFACache::SELF_LOOP_ACCEL_BIT) != 0)
+      pos = skip_to_byte(input, pos, input.size(),
+                         cache.accel_exit_byte_at(cur_off));
+    if (internal.has_prefix_byte) {
+      const uint16_t st =
+          cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
+      if (st != DFACache::UNCOMPUTED)
+        start_off = st & DFACache::OFFSET_MASK;
+    }
+  } else {
+    const uint16_t start_tagged =
+        cache.lookup(internal.root, DFACache::Mode::UnanchoredFwd);
+    if (start_tagged == DFACache::UNCOMPUTED)
+      return cpp::nullopt;
+    start_off = start_tagged & DFACache::OFFSET_MASK;
+    cur_off = start_off;
+  }
+
+  for (; pos < input.size();) {
+    if (start_off != DFACache::UNCOMPUTED && cur_off == start_off &&
+        internal.has_prefix_byte) {
       pos = skip_to_byte(input, pos, input.size(), internal.prefix_byte);
       if (pos >= input.size())
         break;
@@ -2230,6 +2326,9 @@ cpp::optional<MatchResult> try_match_warm(const RegexInternal &internal,
       return MatchResult::Match;
     return cpp::nullopt;
   }
+  if ((ua & ANCHOR_EOL) != 0 && (eflags & REG_NOTEOL) == 0 &&
+      cache.is_eol_nullable_at(cur_off))
+    return MatchResult::Match;
   return MatchResult::NoMatch;
 }
 

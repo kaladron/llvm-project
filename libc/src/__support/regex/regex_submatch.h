@@ -89,6 +89,9 @@ struct SubmatchNode {
 };
 static_assert(sizeof(SubmatchNode) == 16, "SubmatchNode must remain 16 bytes");
 
+/// Opaque cached span-independent submatch NFA owned by SubmatchTree.
+struct CachedSubmatchNFA;
+
 /// Immutable parse tree preserving group boundaries, left-associative
 /// concatenation, repetition bounds, and backreferences.  Built when subgroup
 /// capture may be requested or when a pattern contains live backreferences
@@ -105,6 +108,10 @@ class SubmatchTree {
   size_t byte_set_capacity = 0;
   SubmatchId root_id = INVALID_SUBMATCH_ID;
   size_t nsub = 0;
+  // Lazily compiled span-independent NFA cached on first subgroup regexec
+  // (mutated only under RegexInternal::lock, then read lock-free).
+  CachedSubmatchNFA *cached_nfa = nullptr;
+  bool nfa_cache_attempted = false;
 
   ErrorOr<SubmatchId> add_node(SubmatchNode node);
   ErrorOr<uint32_t> intern_byte_set(const ByteSet &bs);
@@ -116,8 +123,13 @@ public:
   static constexpr size_t MAX_NODES = 16384;
 
   constexpr SubmatchTree() = default;
+  ~SubmatchTree();
   SubmatchTree(SubmatchTree &&) = delete;
   SubmatchTree &operator=(SubmatchTree &&) = delete;
+
+  bool is_nfa_cache_attempted() const { return nfa_cache_attempted; }
+  const CachedSubmatchNFA *get_cached_nfa() const { return cached_nfa; }
+  void set_cached_nfa(CachedSubmatchNFA *nfa);
 
   size_t size() const { return node_count; }
   size_t num_groups() const { return nsub; }
@@ -149,16 +161,27 @@ public:
   ErrorOr<SubmatchId> make_group(uint16_t group_id, SubmatchId body);
 };
 
+/// Compiles a span-independent SubmatchNFA for caching across regexec calls.
+/// Returns nullptr if the pattern is fixed-length or exceeds MAX_NFA_STATES
+/// when unclamped (in which case extract_submatches falls back to span-clamped
+/// compilation).
+CachedSubmatchNFA *compile_cached_submatch_nfa(const SubmatchTree &tree);
+
+/// Destroys a CachedSubmatchNFA allocated by compile_cached_submatch_nfa.
+void destroy_cached_submatch_nfa(CachedSubmatchNFA *nfa);
+
 /// Populates pmatch[1 .. min(pmatch.size() - 1, tree.num_groups())] with
 /// POSIX leftmost-longest / Okui-Suzuki subexpression offsets for the already
 /// confirmed whole-match slice [span.start, span.end) within input.
 ///
 /// Self-contained and lock-free: reads only immutable Gen-0 SubmatchTree data
-/// and allocates bounded caller-local scratch buffers so it can run safely
-/// outside any lock on RegexInternal::pool.
+/// (and optional immutable cached_nfa) and allocates bounded caller-local
+/// scratch buffers so it can run safely outside any lock on
+/// RegexInternal::pool.
 MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
                                MatchSpan span, regoff_t base_offset, int cflags,
-                               int eflags, cpp::span<regmatch_t> pmatch);
+                               int eflags, cpp::span<regmatch_t> pmatch,
+                               const CachedSubmatchNFA *cached_nfa = nullptr);
 
 } // namespace regex
 } // namespace LIBC_NAMESPACE_DECL

@@ -2048,9 +2048,41 @@ ErrorOr<SubmatchId> SubmatchTree::make_group(uint16_t group_id,
   return add_node(n);
 }
 
+struct CachedSubmatchNFA {
+  SubmatchNFA nfa;
+};
+
+SubmatchTree::~SubmatchTree() { destroy_cached_submatch_nfa(cached_nfa); }
+
+void SubmatchTree::set_cached_nfa(CachedSubmatchNFA *nfa) {
+  if (cached_nfa != nfa)
+    destroy_cached_submatch_nfa(cached_nfa);
+  cached_nfa = nfa;
+  nfa_cache_attempted = true;
+}
+
+CachedSubmatchNFA *compile_cached_submatch_nfa(const SubmatchTree &tree) {
+  if (tree.num_groups() == 0 || tree.root() == INVALID_SUBMATCH_ID ||
+      tree.get(tree.root()).fixed_len != VARIABLE_LEN)
+    return nullptr;
+  cpp::unique_ptr<uint16_t[]> ranks;
+  if (!assign_preorder_ranks(tree, ranks))
+    return nullptr;
+  auto cached = make_unique<CachedSubmatchNFA>();
+  if (!cached)
+    return nullptr;
+  if (!compile_submatch_nfa(tree, ranks.get(),
+                            cpp::numeric_limits<size_t>::max(), cached->nfa))
+    return nullptr;
+  return cached.release();
+}
+
+void destroy_cached_submatch_nfa(CachedSubmatchNFA *nfa) { delete nfa; }
+
 MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
                                MatchSpan span, regoff_t base_offset, int cflags,
-                               int eflags, cpp::span<regmatch_t> pmatch) {
+                               int eflags, cpp::span<regmatch_t> pmatch,
+                               const CachedSubmatchNFA *cached_nfa) {
   if (pmatch.size() <= 1 || tree.num_groups() == 0 ||
       tree.root() == INVALID_SUBMATCH_ID)
     return MatchResult::Match;
@@ -2058,6 +2090,10 @@ MatchResult extract_submatches(const SubmatchTree &tree, cpp::string_view input,
   // Fixed-offset fast path: O(groups) integer arithmetic, zero NFA simulation.
   if (tree.get(tree.root()).fixed_len != VARIABLE_LEN)
     return extract_fixed_submatches(tree, span, base_offset, pmatch);
+
+  if (cached_nfa != nullptr)
+    return run_submatch_nfa(cached_nfa->nfa, tree, input, span, base_offset,
+                            cflags, eflags, pmatch);
 
   cpp::unique_ptr<uint16_t[]> ranks;
   if (!assign_preorder_ranks(tree, ranks))

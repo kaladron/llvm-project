@@ -48,6 +48,7 @@ add_entrypoint_object(
     libc.src.__support.regex.regex_internal
     libc.src.__support.regex.regex_matcher
     libc.src.__support.regex.regex_submatch
+    libc.src.string.string_length
   CXX_STANDARD
     20
 )
