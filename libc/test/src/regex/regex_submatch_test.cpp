@@ -713,6 +713,24 @@ TEST(LlvmLibcRegexSubmatchTest, OnePassDeterministicFastPath) {
     EXPECT_EQ(pm[2].rm_so, regoff_t(3));
     EXPECT_EQ(pm[2].rm_eo, regoff_t(4));
   }
+  // >16 capturing groups falls back cleanly from OnePassDFA (max 16 groups).
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(
+            &preg,
+            "^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)(p)(q+)$",
+            REG_EXTENDED),
+        0);
+    scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    regmatch_t pm[18] = {};
+    ASSERT_EQ(LIBC_NAMESPACE::regexec(&preg, "abcdefghijklmnopqq", 18, pm, 0),
+              0);
+    EXPECT_EQ(pm[1].rm_so, regoff_t(0));
+    EXPECT_EQ(pm[1].rm_eo, regoff_t(1));
+    EXPECT_EQ(pm[17].rm_so, regoff_t(16));
+    EXPECT_EQ(pm[17].rm_eo, regoff_t(18));
+  }
 }
 
 #if defined(LIBC_ADD_NULL_CHECKS)

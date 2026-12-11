@@ -750,6 +750,24 @@ TEST(LlvmLibcRegexTest, AnchoredWarmDfaAndCachedSubmatch) {
     check_warm("^[^x]*$", ns, "abcxdef", 0, REG_NOMATCH);
     check_warm("^foo:[^:]*:bar$", ns, "foo:zzzzzzzz:bar", 0, 0);
     check_warm("^foo:[^:]*:bar$", ns, "foo:zzzzzzzz:barx", 0, REG_NOMATCH);
+    // Non-REG_NOSUB patterns called with nmatch == 0 (widened anchor_mask).
+    check_warm("^foo$", REG_EXTENDED, "foo", 0, 0);
+    check_warm("^foo$", REG_EXTENDED, "foo", REG_NOTEOL, REG_NOMATCH);
+    check_warm("a$|^b", REG_EXTENDED, "xa", 0, 0);
+    check_warm("a$|^b", REG_EXTENDED, "xa", REG_NOTEOL, REG_NOMATCH);
+    // Repeated anchored backreference prefilter mixing 0, REG_NOTBOL, REG_NOTEOL.
+    {
+      regex_t preg{};
+      ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(^\(a\)\1$)", 0), 0);
+      scope_exit guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+      for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "aa", 0, nullptr, 0), 0);
+        EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "aa", 0, nullptr, REG_NOTBOL),
+                  REG_NOMATCH);
+        EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "aa", 0, nullptr, REG_NOTEOL),
+                  REG_NOMATCH);
+      }
+    }
   }
 
   // Bounded a{255} fits in DFACache (MAX_DFA_STATES = 512) without thrashing.

@@ -2165,6 +2165,98 @@ LIBC_NOINLINE uint16_t compute_onepass_classes(
   return num_classes;
 }
 
+LIBC_NOINLINE bool fill_onepass_consuming_row(
+    const NfaState &st, const SubmatchTree &tree,
+    const cpp::array<uint8_t, 256> &bytemap, uint16_t num_classes,
+    uint16_t state_idx, uint16_t dst, uint16_t reset_mask, uint32_t tag_mask,
+    OnePassCell *table_buf) {
+  ByteSet matched_cls;
+  if (st.op == NfaOp::Literal) {
+    matched_cls.set(bytemap[static_cast<uint8_t>(st.val)]);
+    matched_cls.set(bytemap[st.aux]);
+  } else {
+    const ByteSet &bs = tree.get_byte_set(st.val);
+    for (size_t b = 0; b < 256; ++b)
+      if (bs.test(b))
+        matched_cls.set(bytemap[b]);
+  }
+  const size_t row_off = static_cast<size_t>(state_idx) * num_classes;
+  for (uint16_t cls = 0; cls < num_classes; ++cls) {
+    if (!matched_cls.test(cls))
+      continue;
+    if (table_buf[row_off + cls].next != ONE_PASS_DEAD)
+      return false; // Ambiguous transition on class cls: not one-pass.
+    table_buf[row_off + cls] = {dst, reset_mask, tag_mask};
+  }
+  return true;
+}
+
+struct OnePassScratch {
+  cpp::unique_ptr<uint16_t[]> nfa_to_op;
+  cpp::unique_ptr<uint8_t[]> visited;
+  cpp::unique_ptr<uint32_t[]> entries;
+  cpp::unique_ptr<OnePassCell[]> table_buf;
+  cpp::unique_ptr<OnePassMatch[]> match_buf;
+  BoundedVec<OnePassDfsFrame> stk;
+
+  LIBC_NOINLINE bool init(size_t nfa_n, size_t max_states,
+                          uint16_t num_classes) {
+    auto a = make_unique_for_overwrite<uint16_t[]>(nfa_n);
+    if (!a)
+      return false;
+    auto b = make_unique_for_overwrite<uint8_t[]>(nfa_n);
+    if (!b)
+      return false;
+    auto c = make_unique_for_overwrite<uint32_t[]>(max_states);
+    if (!c)
+      return false;
+    auto d = make_unique<OnePassCell[]>(max_states * num_classes);
+    if (!d)
+      return false;
+    auto e = make_unique<OnePassMatch[]>(max_states);
+    if (!e)
+      return false;
+    nfa_to_op = a.take_unique();
+    visited = b.take_unique();
+    entries = c.take_unique();
+    table_buf = d.take_unique();
+    match_buf = e.take_unique();
+    for (size_t i = 0; i < nfa_n; ++i)
+      nfa_to_op[i] = ONE_PASS_DEAD;
+    return true;
+  }
+};
+
+LIBC_NOINLINE bool finalize_onepass_tables(const OnePassScratch &sc,
+                                           uint16_t num_st,
+                                           uint16_t num_classes,
+                                           OnePassDFA &out) {
+  auto compact_table =
+      make_unique_for_overwrite<OnePassCell[]>(static_cast<size_t>(num_st) *
+                                               num_classes);
+  if (!compact_table)
+    return false;
+  auto compact_match = make_unique_for_overwrite<OnePassMatch[]>(num_st);
+  if (!compact_match)
+    return false;
+  const size_t used_cells = static_cast<size_t>(num_st) * num_classes;
+  for (size_t i = 0; i < used_cells; ++i)
+    compact_table[i] = sc.table_buf[i];
+  for (uint16_t i = 0; i < num_st; ++i)
+    compact_match[i] = sc.match_buf[i];
+  out.table = compact_table.take_unique();
+  out.match_ops = compact_match.take_unique();
+  out.num_states = num_st;
+  out.num_classes = num_classes;
+  return true;
+}
+
+LIBC_NOINLINE bool push_onepass_frame(BoundedVec<OnePassDfsFrame> &stk,
+                                      uint32_t id, uint16_t rm, uint32_t tm,
+                                      bool branched) {
+  return stk.push({id, rm, tm, branched}, MAX_NFA_STATES * 2);
+}
+
 LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
                                        const SubmatchTree &tree,
                                        OnePassDFA &out) {
@@ -2181,36 +2273,24 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
   if (max_states < 2)
     return false;
 
-  auto nfa_to_op = make_unique_for_overwrite<uint16_t[]>(nfa_n);
-  if (!nfa_to_op)
+  auto sc_ptr = make_unique<OnePassScratch>();
+  if (!sc_ptr)
     return false;
-  auto visited = make_unique_for_overwrite<uint8_t[]>(nfa_n);
-  if (!visited)
+  OnePassScratch &sc = *sc_ptr;
+  if (!sc.init(nfa_n, max_states, num_classes))
     return false;
-  auto entries = make_unique_for_overwrite<uint32_t[]>(max_states);
-  if (!entries)
-    return false;
-  auto table_buf = make_unique<OnePassCell[]>(max_states * num_classes);
-  if (!table_buf)
-    return false;
-  auto match_buf = make_unique<OnePassMatch[]>(max_states);
-  if (!match_buf)
-    return false;
-
-  for (size_t i = 0; i < nfa_n; ++i)
-    nfa_to_op[i] = ONE_PASS_DEAD;
 
   auto get_or_add_state = [&](uint32_t nfa_id, uint16_t &num_st) -> uint16_t {
     if (nfa_id >= nfa_n)
       return ONE_PASS_DEAD;
-    if (nfa_to_op[nfa_id] != ONE_PASS_DEAD)
-      return nfa_to_op[nfa_id];
+    if (sc.nfa_to_op[nfa_id] != ONE_PASS_DEAD)
+      return sc.nfa_to_op[nfa_id];
     if (num_st >= max_states)
       return ONE_PASS_DEAD;
     const uint16_t sid = num_st;
     ++num_st;
-    nfa_to_op[nfa_id] = sid;
-    entries[sid] = nfa_id;
+    sc.nfa_to_op[nfa_id] = sid;
+    sc.entries[sid] = nfa_id;
     return sid;
   };
 
@@ -2218,34 +2298,33 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
   if (get_or_add_state(nfa.start, num_st) == ONE_PASS_DEAD)
     return false;
 
-  BoundedVec<OnePassDfsFrame> stk;
   for (uint16_t s = 0; s < num_st; ++s) {
     for (size_t i = 0; i < nfa_n; ++i)
-      visited[i] = 0;
-    stk.clear();
-    if (!stk.push({entries[s], 0, 0, false}, MAX_NFA_STATES * 2))
+      sc.visited[i] = 0;
+    sc.stk.clear();
+    if (!push_onepass_frame(sc.stk, sc.entries[s], 0, 0, false))
       return false;
 
-    while (!stk.empty()) {
-      const OnePassDfsFrame f = stk.pop();
+    while (!sc.stk.empty()) {
+      const OnePassDfsFrame f = sc.stk.pop();
       if (f.id >= nfa_n)
         return false;
-      if (visited[f.id] != 0)
+      if (sc.visited[f.id] != 0)
         return false; // Epsilon cycle or diamond ambiguity: not one-pass.
-      visited[f.id] = 1;
+      sc.visited[f.id] = 1;
 
       const NfaState &st = nfa.states[f.id];
       switch (st.op) {
       case NfaOp::Dead:
         break;
       case NfaOp::Match:
-        if (match_buf[s].valid != 0)
+        if (sc.match_buf[s].valid != 0)
           return false;
-        match_buf[s] = {f.reset_mask, 1, f.tag_mask};
+        sc.match_buf[s] = {f.reset_mask, 1, f.tag_mask};
         break;
       case NfaOp::Jump:
-        if (!stk.push({st.out1, f.reset_mask, f.tag_mask, f.branched},
-                      MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out1, f.reset_mask, f.tag_mask,
+                                f.branched))
           return false;
         break;
       case NfaOp::IterEnter:
@@ -2254,18 +2333,21 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
         // history tracking; fall back to run_submatch_nfa().
         return false;
       case NfaOp::Anchor:
-        if (!((entries[s] == nfa.start && !f.branched) ||
+        // Safe because extract_submatches() is only called on spans already
+        // confirmed by the matcher: an unbranched start anchor or unconditional
+        // match-suffix anchor must have been satisfied on every confirmed span.
+        if (!((sc.entries[s] == nfa.start && !f.branched) ||
               is_unconditional_match_suffix(nfa, st.out1)))
           return false;
-        if (!stk.push({st.out1, f.reset_mask, f.tag_mask, f.branched},
-                      MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out1, f.reset_mask, f.tag_mask,
+                                f.branched))
           return false;
         break;
       case NfaOp::Split:
-        if (!stk.push({st.out2, f.reset_mask, f.tag_mask, true},
-                      MAX_NFA_STATES * 2) ||
-            !stk.push({st.out1, f.reset_mask, f.tag_mask, true},
-                      MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out2, f.reset_mask, f.tag_mask,
+                                true) ||
+            !push_onepass_frame(sc.stk, st.out1, f.reset_mask, f.tag_mask,
+                                true))
           return false;
         break;
       case NfaOp::TagOpen: {
@@ -2284,7 +2366,7 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
             tm &= ~(3u << ((inner - 1) * 2));
           }
         }
-        if (!stk.push({st.out1, rm, tm, f.branched}, MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out1, rm, tm, f.branched))
           return false;
         break;
       }
@@ -2293,8 +2375,7 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
         uint32_t tm = f.tag_mask;
         if (g >= 1 && g <= ONE_PASS_MAX_GROUPS)
           tm |= 1u << ((g - 1) * 2 + 1);
-        if (!stk.push({st.out1, f.reset_mask, tm, f.branched},
-                      MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out1, f.reset_mask, tm, f.branched))
           return false;
         break;
       }
@@ -2309,7 +2390,7 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
             tm &= ~(3u << ((g - 1) * 2));
           }
         }
-        if (!stk.push({st.out1, rm, tm, f.branched}, MAX_NFA_STATES * 2))
+        if (!push_onepass_frame(sc.stk, st.out1, rm, tm, f.branched))
           return false;
         break;
       }
@@ -2318,51 +2399,17 @@ LIBC_NOINLINE bool try_compile_onepass(const SubmatchNFA &nfa,
         const uint16_t dst = get_or_add_state(st.out1, num_st);
         if (dst == ONE_PASS_DEAD)
           return false;
-        // Mark which equivalence classes match this consuming state.
-        ByteSet matched_cls;
-        if (st.op == NfaOp::Literal) {
-          matched_cls.set(out.bytemap[static_cast<uint8_t>(st.val)]);
-          matched_cls.set(out.bytemap[st.aux]);
-        } else {
-          const ByteSet &bs = tree.get_byte_set(st.val);
-          for (size_t b = 0; b < 256; ++b)
-            if (bs.test(b))
-              matched_cls.set(out.bytemap[b]);
-        }
-        const size_t row_off = static_cast<size_t>(s) * num_classes;
-        for (uint16_t cls = 0; cls < num_classes; ++cls) {
-          if (!matched_cls.test(cls))
-            continue;
-          if (table_buf[row_off + cls].next != ONE_PASS_DEAD)
-            return false; // Ambiguous transition on class cls: not one-pass.
-          table_buf[row_off + cls] = {dst, f.reset_mask, f.tag_mask};
-        }
+        if (!fill_onepass_consuming_row(st, tree, out.bytemap, num_classes, s,
+                                        dst, f.reset_mask, f.tag_mask,
+                                        sc.table_buf.get()))
+          return false;
         break;
       }
       }
     }
   }
 
-  // Shrink final tables to exact num_st rows so idle memory stays minimal.
-  auto compact_table =
-      make_unique_for_overwrite<OnePassCell[]>(static_cast<size_t>(num_st) *
-                                               num_classes);
-  if (!compact_table)
-    return false;
-  auto compact_match = make_unique_for_overwrite<OnePassMatch[]>(num_st);
-  if (!compact_match)
-    return false;
-  const size_t used_cells = static_cast<size_t>(num_st) * num_classes;
-  for (size_t i = 0; i < used_cells; ++i)
-    compact_table[i] = table_buf[i];
-  for (uint16_t i = 0; i < num_st; ++i)
-    compact_match[i] = match_buf[i];
-
-  out.table = compact_table.take_unique();
-  out.match_ops = compact_match.take_unique();
-  out.num_states = num_st;
-  out.num_classes = num_classes;
-  return true;
+  return finalize_onepass_tables(sc, num_st, num_classes, out);
 }
 
 LIBC_INLINE void apply_onepass_ops(uint16_t reset_mask, uint32_t tag_mask,

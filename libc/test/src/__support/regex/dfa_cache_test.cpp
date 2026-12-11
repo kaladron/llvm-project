@@ -642,3 +642,54 @@ TEST(LlvmLibcRegexDfaCacheTest, ByteSetLimitFallbackAndGen1Flush) {
     EXPECT_EQ(ri.pool.num_byte_sets(), ExprPool::MAX_BYTE_SETS);
   }
 }
+
+TEST(LlvmLibcRegexDfaCacheTest, AnchoredWarmHitA255StabilityAndMaxCells) {
+  // White-box check: ^foo$ hits try_match_warm() after one cold call.
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("^foo$", REG_EXTENDED | REG_NOSUB, ri));
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match(ri, "foo"), MatchResult::Match);
+    ASSERT_NE(ri.dfa_cache.get(), nullptr);
+    auto warm = LIBC_NAMESPACE::regex::try_match_warm(ri, "foo");
+    ASSERT_TRUE(warm.has_value());
+    EXPECT_EQ(*warm, MatchResult::Match);
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match(ri, "foo", REG_NOTBOL),
+              MatchResult::NoMatch);
+    auto warm_notbol =
+        LIBC_NAMESPACE::regex::try_match_warm(ri, "foo", REG_NOTBOL);
+    ASSERT_TRUE(warm_notbol.has_value());
+    EXPECT_EQ(*warm_notbol, MatchResult::NoMatch);
+  }
+
+  // White-box check: ^a{255}$ stays warm without evicting/flushing DFACache.
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("^a{255}$", REG_EXTENDED | REG_NOSUB, ri));
+    char buf[256];
+    for (size_t i = 0; i < 255; ++i)
+      buf[i] = 'a';
+    buf[255] = '\0';
+    ASSERT_EQ(LIBC_NAMESPACE::regex::match(ri, buf), MatchResult::Match);
+    ASSERT_NE(ri.dfa_cache.get(), nullptr);
+    const uint32_t gen_after_cold = ri.dfa_cache->generation();
+    for (int i = 0; i < 4; ++i) {
+      auto warm = LIBC_NAMESPACE::regex::try_match_warm(ri, buf);
+      ASSERT_TRUE(warm.has_value());
+      EXPECT_EQ(*warm, MatchResult::Match);
+    }
+    EXPECT_EQ(ri.dfa_cache->generation(), gen_after_cold);
+  }
+
+  // Reduced max_cells budget (including max_states < 2 rejection and retry).
+  {
+    RegexInternal ri;
+    ASSERT_TRUE(compile_internal("abc", REG_EXTENDED | REG_NOSUB, ri));
+    DFACache cache;
+    // 4 classes ('a','b','c',other): max_cells = 4 yields max_states = 1 < 2.
+    EXPECT_FALSE(cache.init(ri.pool, ri.cflags, /*max_cells=*/4));
+    EXPECT_FALSE(cache.is_initialized());
+    // Retry with valid reduced budget (max_cells = 16 -> max_states = 4).
+    ASSERT_TRUE(cache.init(ri.pool, ri.cflags, /*max_cells=*/16));
+    EXPECT_TRUE(cache.is_initialized());
+  }
+}
