@@ -23,6 +23,12 @@ macros:
     macro_header: pthread-macros.h
   - macro_name: "PTHREAD_MUTEX_ROBUST"
     macro_header: pthread-macros.h
+  - macro_name: "PTHREAD_PRIO_NONE"
+    macro_header: pthread-macros.h
+  - macro_name: "PTHREAD_PRIO_INHERIT"
+    macro_header: pthread-macros.h
+  - macro_name: "PTHREAD_PRIO_PROTECT"
+    macro_header: pthread-macros.h
   - macro_name: "PTHREAD_BARRIER_SERIAL_THREAD"
     macro_header: pthread-macros.h
   - macro_name: "PTHREAD_ONCE_INIT"
@@ -373,6 +379,13 @@ functions:
     return_type: int
     arguments:
       - type: pthread_mutexattr_t *
+  - name: pthread_mutexattr_getprotocol
+    standards:
+      - posix
+    return_type: int
+    arguments:
+      - type: const pthread_mutexattr_t *__restrict
+      - type: int *__restrict
   - name: pthread_mutexattr_getpshared
     return_type: int
     arguments:
@@ -392,6 +405,13 @@ functions:
     return_type: int
     arguments:
       - type: pthread_mutexattr_t *
+  - name: pthread_mutexattr_setprotocol
+    standards:
+      - posix
+    return_type: int
+    arguments:
+      - type: pthread_mutexattr_t *
+      - type: int
   - name: pthread_mutexattr_setpshared
     return_type: int
     arguments:

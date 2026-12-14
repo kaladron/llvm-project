@@ -16,8 +16,11 @@
 #include "src/pthread/pthread_mutex_timedlock.h"
 #include "src/pthread/pthread_mutex_trylock.h"
 #include "src/pthread/pthread_mutex_unlock.h"
+#include "src/pthread/pthread_mutexattr.h"
 #include "src/pthread/pthread_mutexattr_destroy.h"
+#include "src/pthread/pthread_mutexattr_getprotocol.h"
 #include "src/pthread/pthread_mutexattr_init.h"
+#include "src/pthread/pthread_mutexattr_setprotocol.h"
 #include "src/pthread/pthread_mutexattr_settype.h"
 #include "src/string/memory_utils/inline_memcpy.h"
 #include "test/IntegrationTest/test.h"
@@ -346,6 +349,44 @@ void multiple_waiters() {
   LIBC_NAMESPACE::pthread_mutex_destroy(&counter_lock);
 }
 
+void mutex_protocol_init_test() {
+  pthread_mutexattr_t attr;
+  pthread_mutex_t m;
+  int protocol = -1;
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutexattr_init(&attr), 0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutexattr_getprotocol(&attr, &protocol), 0);
+  ASSERT_EQ(protocol, PTHREAD_PRIO_NONE);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_init(&m, &attr), 0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_destroy(&m), 0);
+
+  // PTHREAD_PRIO_INHERIT is stored in the attribute object, while
+  // pthread_mutex_init rejects it with ENOTSUP until PI mutexes are wired up.
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutexattr_setprotocol(&attr,
+                                                          PTHREAD_PRIO_INHERIT),
+            0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_init(&m, &attr), ENOTSUP);
+
+  ASSERT_EQ(
+      LIBC_NAMESPACE::pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_NONE),
+      0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_init(&m, &attr), 0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_destroy(&m), 0);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutexattr_destroy(&attr), 0);
+
+  // Forged attribute bit patterns with unsupported or invalid protocols.
+  constexpr unsigned int PROTOCOL_SHIFT = static_cast<unsigned int>(
+      LIBC_NAMESPACE::PThreadMutexAttrPos::PROTOCOL_SHIFT);
+  constexpr unsigned int INVALID_PROTOCOL = 3u;
+
+  pthread_mutexattr_t forged_protect =
+      static_cast<pthread_mutexattr_t>(PTHREAD_PRIO_PROTECT << PROTOCOL_SHIFT);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_init(&m, &forged_protect), ENOTSUP);
+
+  pthread_mutexattr_t forged_invalid =
+      static_cast<pthread_mutexattr_t>(INVALID_PROTOCOL << PROTOCOL_SHIFT);
+  ASSERT_EQ(LIBC_NAMESPACE::pthread_mutex_init(&m, &forged_invalid), EINVAL);
+}
+
 TEST_MAIN() {
   relay_counter();
   wait_and_step();
@@ -355,5 +396,6 @@ TEST_MAIN() {
   error_checking_mutex_test();
   multiple_waiters();
   timedlock_test();
+  mutex_protocol_init_test();
   return 0;
 }

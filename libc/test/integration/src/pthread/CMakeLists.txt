@@ -16,8 +16,11 @@ add_integration_test(
     libc.src.pthread.pthread_mutex_timedlock
     libc.src.pthread.pthread_mutex_trylock
     libc.src.pthread.pthread_mutex_unlock
+    libc.src.pthread.pthread_mutexattr
     libc.src.pthread.pthread_mutexattr_destroy
+    libc.src.pthread.pthread_mutexattr_getprotocol
     libc.src.pthread.pthread_mutexattr_init
+    libc.src.pthread.pthread_mutexattr_setprotocol
     libc.src.pthread.pthread_mutexattr_settype
     libc.src.pthread.pthread_create
     libc.src.pthread.pthread_join

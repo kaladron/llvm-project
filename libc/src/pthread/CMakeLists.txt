@@ -412,8 +412,9 @@ add_header_library(
   HDRS
     pthread_mutexattr.h
   DEPENDS
+    libc.hdr.pthread_macros
+    libc.hdr.types.pthread_mutexattr_t
     libc.src.__support.common
-    libc.include.pthread
 )
 
 add_entrypoint_object(
@@ -508,6 +509,32 @@ add_entrypoint_object(
 )
 
 add_entrypoint_object(
+  pthread_mutexattr_getprotocol
+  SRCS
+    pthread_mutexattr_getprotocol.cpp
+  HDRS
+    pthread_mutexattr_getprotocol.h
+  DEPENDS
+    .pthread_mutexattr
+    libc.hdr.types.pthread_mutexattr_t
+    libc.src.__support.macros.null_check
+)
+
+add_entrypoint_object(
+  pthread_mutexattr_setprotocol
+  SRCS
+    pthread_mutexattr_setprotocol.cpp
+  HDRS
+    pthread_mutexattr_setprotocol.h
+  DEPENDS
+    .pthread_mutexattr
+    libc.hdr.errno_macros
+    libc.hdr.pthread_macros
+    libc.hdr.types.pthread_mutexattr_t
+    libc.src.__support.macros.null_check
+)
+
+add_entrypoint_object(
   pthread_barrier_init
   SRCS
     pthread_barrier_init.cpp
@@ -548,6 +575,7 @@ add_entrypoint_object(
     pthread_mutex_init.h
   DEPENDS
     .pthread_mutexattr
+    libc.hdr.errno_macros
     libc.include.pthread
     libc.src.__support.threads.mutex
 )

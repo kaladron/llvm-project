@@ -439,6 +439,14 @@ add_proxy_header_library(
 )
 
 add_proxy_header_library(
+  pthread_mutexattr_t
+  HDRS
+    pthread_mutexattr_t.h
+  FULL_BUILD_DEPENDS
+    libc.include.llvm-libc-types.pthread_mutexattr_t
+)
+
+add_proxy_header_library(
   pthread_t
   HDRS
     pthread_t.h

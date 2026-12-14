@@ -9,6 +9,7 @@
 #include "pthread_mutex_init.h"
 #include "pthread_mutexattr.h"
 
+#include "hdr/errno_macros.h"
 #include "src/__support/CPP/new.h"
 #include "src/__support/common.h"
 #include "src/__support/macros/config.h"
@@ -38,6 +39,16 @@ LLVM_LIBC_FUNCTION(int, pthread_mutex_init,
   case PTHREAD_MUTEX_RECURSIVE:
     is_recursive = true;
     break;
+  }
+
+  switch (get_mutexattr_protocol(mutexattr)) {
+  case PTHREAD_PRIO_NONE:
+    break;
+  case PTHREAD_PRIO_INHERIT:
+  case PTHREAD_PRIO_PROTECT:
+    return ENOTSUP;
+  default:
+    return EINVAL;
   }
 
   bool is_robust = false;

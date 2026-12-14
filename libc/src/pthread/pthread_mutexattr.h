@@ -9,10 +9,10 @@
 #ifndef LLVM_LIBC_SRC_PTHREAD_PTHREAD_MUTEXATTR_H
 #define LLVM_LIBC_SRC_PTHREAD_PTHREAD_MUTEXATTR_H
 
+#include "hdr/pthread_macros.h"
+#include "hdr/types/pthread_mutexattr_t.h"
 #include "src/__support/common.h"
 #include "src/__support/macros/config.h"
-
-#include <pthread.h>
 
 namespace LIBC_NAMESPACE_DECL {
 
@@ -26,13 +26,18 @@ enum class PThreadMutexAttrPos : unsigned int {
   PSHARED_SHIFT = 3,
   PSHARED_MASK = 0x1 << PSHARED_SHIFT,
 
-  // TODO: Add a mask for protocol and prioceiling when it is supported.
+  PROTOCOL_SHIFT = 4,
+  PROTOCOL_MASK = 0x3 << PROTOCOL_SHIFT,
+
+  // TODO: Add a mask for prioceiling when it is supported.
 };
 
 constexpr pthread_mutexattr_t DEFAULT_MUTEXATTR =
     PTHREAD_MUTEX_DEFAULT << unsigned(PThreadMutexAttrPos::TYPE_SHIFT) |
     PTHREAD_MUTEX_STALLED << unsigned(PThreadMutexAttrPos::ROBUST_SHIFT) |
-    PTHREAD_PROCESS_PRIVATE << unsigned(PThreadMutexAttrPos::PSHARED_SHIFT);
+    PTHREAD_PROCESS_PRIVATE << unsigned(PThreadMutexAttrPos::PSHARED_SHIFT) |
+    PTHREAD_PRIO_NONE << static_cast<unsigned int>(
+        PThreadMutexAttrPos::PROTOCOL_SHIFT);
 
 LIBC_INLINE int get_mutexattr_type(pthread_mutexattr_t attr) {
   return (attr & unsigned(PThreadMutexAttrPos::TYPE_MASK)) >>
@@ -47,6 +52,12 @@ LIBC_INLINE int get_mutexattr_robust(pthread_mutexattr_t attr) {
 LIBC_INLINE int get_mutexattr_pshared(pthread_mutexattr_t attr) {
   return (attr & unsigned(PThreadMutexAttrPos::PSHARED_MASK)) >>
          unsigned(PThreadMutexAttrPos::PSHARED_SHIFT);
+}
+
+LIBC_INLINE constexpr int get_mutexattr_protocol(pthread_mutexattr_t attr) {
+  return static_cast<int>(
+      (attr & static_cast<unsigned int>(PThreadMutexAttrPos::PROTOCOL_MASK)) >>
+      static_cast<unsigned int>(PThreadMutexAttrPos::PROTOCOL_SHIFT));
 }
 
 } // namespace LIBC_NAMESPACE_DECL
