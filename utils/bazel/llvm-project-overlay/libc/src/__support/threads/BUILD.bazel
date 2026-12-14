@@ -85,14 +85,21 @@ libc_support_library(
     }),
     deps = [
         ":linux_futex_word_type",
+        "//libc/hdr:errno_macros",
+        "//libc/hdr:stdint_proxy",
+        "//libc/hdr:time_macros",
+        "//libc/hdr/types:clockid_t",
         "//libc/hdr/types:struct_timespec",
         "//libc/src/__support:error_or",
         "//libc/src/__support/CPP:atomic",
         "//libc/src/__support/CPP:limits",
         "//libc/src/__support/CPP:optional",
         "//libc/src/__support/OSUtil:syscall",
+        "//libc/src/__support/OSUtil/linux/syscall_wrappers:clock_gettime",
+        "//libc/src/__support/OSUtil/linux/syscall_wrappers:sched_yield",
         "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
+        "//libc/src/__support/macros:optimization",
         "//libc/src/__support/time",
     ],
 )
@@ -186,6 +193,7 @@ libc_support_library(
         ":sleep",
         "//libc/hdr:errno_macros",
         "//libc/src/__support:common",
+        "//libc/src/__support:error_or",
         "//libc/src/__support:libc_assert",
         "//libc/src/__support/CPP:atomic",
         "//libc/src/__support/CPP:optional",
@@ -193,6 +201,7 @@ libc_support_library(
         "//libc/src/__support/macros:config",
         "//libc/src/__support/macros:optimization",
         "//libc/src/__support/time",
+        "//libc/src/__support/time:clock_gettime",
     ],
 )
 

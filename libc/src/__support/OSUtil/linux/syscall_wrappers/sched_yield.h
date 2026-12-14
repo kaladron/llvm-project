@@ -30,6 +30,10 @@ LIBC_INLINE ErrorOr<int> sched_yield() {
   return syscall_ret;
 }
 
+// Best-effort scheduler yield for internal backoff loops (SYS_sched_yield
+// always succeeds on Linux).
+LIBC_INLINE void yield_thread() { (void)sched_yield(); }
+
 } // namespace linux_syscalls
 } // namespace LIBC_NAMESPACE_DECL
 

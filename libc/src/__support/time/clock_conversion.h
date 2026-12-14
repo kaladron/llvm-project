@@ -9,9 +9,13 @@
 #ifndef LLVM_LIBC_SRC___SUPPORT_TIME_CLOCK_CONVERSION_H
 #define LLVM_LIBC_SRC___SUPPORT_TIME_CLOCK_CONVERSION_H
 
+#include "hdr/types/clockid_t.h"
+#include "hdr/types/struct_timespec.h"
+#include "src/__support/CPP/optional.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
+#include "src/__support/time/clock_conversion_math.h"
 #include "src/__support/time/clock_gettime.h"
-#include "src/__support/time/units.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace internal {
@@ -23,39 +27,30 @@ namespace internal {
 // in terms of the clock identified by param to.
 //
 // Internally it obtains the current time of both clocks with
-// clock_gettime, then subtracts the source clock’s value and
-// adds the target clock’s value. The result is normalised so that
-// the nanoseconds field is always in the range [0, 1 s).
+// clock_gettime, then subtracts the source clock's value and
+// adds the target clock's value. The result is normalised so that
+// the nanoseconds field is always in the range [0, 1 s), saturating to
+// [TIME_MIN, TIME_MAX] on overflow.
 //
 // This is useful, for example, for converting a value obtained from
-// CLOCK_MONOTONIC to CLOCK_REALTIME (or vice‑versa) so that the
+// CLOCK_MONOTONIC to CLOCK_REALTIME (or vice-versa) so that the
 // timestamp can be displayed to a user or stored in a format that
 // is independent of the original clock domain.
 //
 // @param input The timestamp to convert
 // @param from Clock ID of the original timestamp (e.g. CLOCK_MONOTONIC).
 // @param to Clock ID of the desired timestamp (e.g. CLOCK_REALTIME).
-// @return The converted timespec
+// @return The converted timespec, or cpp::nullopt if reading either clock
+// fails.
 //
-LIBC_INLINE timespec convert_clock(timespec input, clockid_t from,
-                                   clockid_t to) {
-  using namespace time_units;
-  timespec from_time;
-  timespec to_time;
-  timespec output;
-  internal::clock_gettime(from, &from_time);
-  internal::clock_gettime(to, &to_time);
-  output.tv_sec = input.tv_sec - from_time.tv_sec + to_time.tv_sec;
-  output.tv_nsec = input.tv_nsec - from_time.tv_nsec + to_time.tv_nsec;
-
-  if (output.tv_nsec >= 1_s_ns) {
-    output.tv_sec++;
-    output.tv_nsec -= 1_s_ns;
-  } else if (output.tv_nsec < 0) {
-    output.tv_sec--;
-    output.tv_nsec += 1_s_ns;
-  }
-  return output;
+LIBC_INLINE cpp::optional<timespec>
+convert_clock(timespec input, clockid_t from, clockid_t to) {
+  timespec from_time{};
+  timespec to_time{};
+  if (!internal::clock_gettime(from, &from_time).has_value() ||
+      !internal::clock_gettime(to, &to_time).has_value())
+    return cpp::nullopt;
+  return convert_clock_timespec(input, from_time, to_time);
 }
 
 } // namespace internal

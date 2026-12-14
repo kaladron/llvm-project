@@ -13,6 +13,8 @@ add_libc_test(
     libc.hdr.types.pid_t
     libc.src.__support.CPP.optional
     libc.src.__support.CPP.scope
+    libc.src.__support.OSUtil.linux.syscall_wrappers.nanosleep
+    libc.src.__support.OSUtil.linux.syscall_wrappers.sched_yield
     libc.src.__support.OSUtil.linux.syscall_wrappers.wait4
     libc.src.__support.threads.raw_mutex
     libc.src.__support.threads.single_threaded

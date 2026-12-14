@@ -19,6 +19,7 @@ libc_support_library(
     name = "time",
     hdrs = glob(["*.h"]),
     deps = [
+        "//libc/hdr:stdint_proxy",
         "//libc/hdr:time_macros",
         "//libc/hdr/types:clockid_t",
         "//libc/hdr/types:struct_timespec",
@@ -27,6 +28,25 @@ libc_support_library(
         "//libc/src/__support:error_or",
         "//libc/src/__support:libc_assert",
         "//libc/src/__support/CPP:expected",
+        "//libc/src/__support/CPP:limits",
+        "//libc/src/__support/CPP:optional",
+        "//libc/src/__support/CPP:type_traits",
+        "//libc/src/__support/macros:attributes",
+        "//libc/src/__support/macros:config",
+    ],
+)
+
+libc_support_library(
+    name = "clock_conversion_math",
+    hdrs = ["clock_conversion_math.h"],
+    deps = [
+        ":time",
+        "//libc/hdr:stdint_proxy",
+        "//libc/hdr/types:struct_timespec",
+        "//libc/hdr/types:time_t",
+        "//libc/src/__support/CPP:limits",
+        "//libc/src/__support/CPP:type_traits",
+        "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
     ],
 )
@@ -39,8 +59,13 @@ libc_support_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":clock_conversion_math",
         ":clock_gettime",
         ":time",
+        "//libc/hdr/types:clockid_t",
+        "//libc/hdr/types:struct_timespec",
+        "//libc/src/__support/CPP:optional",
+        "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
     ],
 )

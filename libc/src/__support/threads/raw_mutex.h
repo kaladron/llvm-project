@@ -12,6 +12,7 @@
 #include "src/__support/CPP/atomic.h"
 #include "src/__support/CPP/optional.h"
 #include "src/__support/common.h"
+#include "src/__support/error_or.h"
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
@@ -20,11 +21,7 @@
 #include "src/__support/threads/single_threaded.h"
 #include "src/__support/threads/sleep.h"
 #include "src/__support/time/abs_timeout.h"
-
-// TODO(bojle): check this for darwin impl
-#ifdef LIBC_COPT_TIMEOUT_ENSURE_MONOTONICITY
 #include "src/__support/time/monotonicity.h"
-#endif
 
 #ifndef LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT
 #define LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT 100
@@ -85,21 +82,49 @@ private:
            futex.exchange(IN_CONTENTION, cpp::MemoryOrder::ACQUIRE) !=
                UNLOCKED) {
       // Contention persists. Park the thread and wait for further notification.
-      ErrorOr<int> res = futex.wait(IN_CONTENTION, timeout, is_pshared);
+      ErrorOr<FutexWaitOutcome> res =
+          timeout ? futex.wait_outcome(IN_CONTENTION, timeout, is_pshared)
+                  : futex.wait_untimed_outcome(IN_CONTENTION, is_pshared);
       if (!res.has_value() && res.error() == ETIMEDOUT)
         return false;
+      Futex::yield_on_unexpected_error(res);
 
       // Avoid post-wake spinning so woken waiters claim the lock immediately
       // rather than giving new arrivals a window to steal it, while skipping a
       // redundant exchange if a spurious wakeup finds IN_CONTENTION intact.
       state = futex.load(cpp::MemoryOrder::RELAXED);
+      if (state != IN_CONTENTION &&
+          futex.exchange(IN_CONTENTION, cpp::MemoryOrder::ACQUIRE) == UNLOCKED)
+        return true;
+      if (timeout && should_stop_waiting_on_timeout(
+                         res, internal::check_timeout_status(*timeout)))
+        return false;
+      state = IN_CONTENTION;
     }
     return true;
   }
 
-  LIBC_INLINE void wake(bool is_pshared) { futex.notify_one(is_pshared); }
+  LIBC_INLINE void wake(bool is_pshared) { futex.wake_one(is_pshared); }
 
 public:
+  // Returns true when a timed futex wait must stop waiting because the deadline
+  // expired or because clock_gettime failed without a working kernel timed
+  // futex path (preventing indefinite hangs when vDSO is absent under seccomp).
+  // Note: on Linux Futex::is_timed_wait_fallback_active() reflects a sticky
+  // process-global latch set after any FUTEX_WAIT_BITSET EPERM/ENOSYS, so if a
+  // sandboxed thread trips it and clock_gettime later fails, callers fail
+  // closed conservatively.
+  LIBC_INLINE static bool
+  should_stop_waiting_on_timeout(const ErrorOr<FutexWaitOutcome> &res,
+                                 internal::TimeoutCheck st) {
+    if (st == internal::TimeoutCheck::Expired)
+      return true;
+    if (st != internal::TimeoutCheck::ClockFailed)
+      return false;
+    return Futex::is_timed_wait_fallback_active() ||
+           (!res.has_value() && res.error() != EINTR) ||
+           (res.has_value() && *res == FutexWaitOutcome::BlindSliceExpired);
+  }
   LIBC_INLINE static void init(RawMutex *mutex) {
     mutex->futex.store(UNLOCKED);
   }

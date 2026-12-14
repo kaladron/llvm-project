@@ -10,28 +10,37 @@
 #define LLVM_LIBC_SRC___SUPPORT_TIME_MONOTONICITY_H
 
 #include "hdr/time_macros.h"
+#include "hdr/types/clockid_t.h" // IWYU pragma: keep
+#include "hdr/types/struct_timespec.h"
 #include "src/__support/libc_assert.h"
+#include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/time/abs_timeout.h"
 #include "src/__support/time/clock_conversion.h"
+#include "src/__support/time/clock_gettime.h"
+
 namespace LIBC_NAMESPACE_DECL {
 namespace internal {
+
 // This function is separated from abs_timeout.
 // This function pulls in the dependency to clock_conversion.h,
 // which may transitively depend on vDSO hence futex. However, this structure
 // would be passed to futex, so we need to avoid cyclic dependencies.
 // This function is going to be used in timed locks. Pthread generally uses
-// realtime clocks for timeouts. However, due to non-monotoncity, realtime
+// realtime clocks for timeouts. However, due to non-monotonicity, realtime
 // clocks reportedly lead to undesired behaviors. Therefore, we also provide a
 // method to convert the timespec to a monotonic clock relative to the time of
 // function call.
 LIBC_INLINE void ensure_monotonicity(AbsTimeout &timeout) {
   if (timeout.is_realtime()) {
-    auto res = AbsTimeout::from_timespec(
-        convert_clock(timeout.get_timespec(), CLOCK_REALTIME, CLOCK_MONOTONIC),
-        false);
+    auto converted =
+        convert_clock(timeout.get_timespec(), CLOCK_REALTIME, CLOCK_MONOTONIC);
+    if (!converted.has_value())
+      return;
 
-    // Clamp the timeout to epoch if becomes negative after the conversion.
+    auto res = AbsTimeout::from_timespec(*converted, false);
+
+    // Clamp the timeout to epoch if it becomes negative after conversion.
     if (!res.has_value() && res.error() == AbsTimeout::Error::BeforeEpoch)
       res = AbsTimeout::from_timespec(timespec{0, 0}, false);
 
@@ -42,6 +51,21 @@ LIBC_INLINE void ensure_monotonicity(AbsTimeout &timeout) {
     timeout = *res;
   }
 }
+
+enum class TimeoutCheck { Active, Expired, ClockFailed };
+
+LIBC_INLINE TimeoutCheck check_timeout_status(const AbsTimeout &timeout) {
+  timespec now{};
+  clockid_t clk = timeout.is_realtime() ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+  if (!internal::clock_gettime(clk, &now).has_value())
+    return TimeoutCheck::ClockFailed;
+  timespec dl = timeout.get_timespec();
+  if (now.tv_sec > dl.tv_sec ||
+      (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec))
+    return TimeoutCheck::Expired;
+  return TimeoutCheck::Active;
+}
+
 } // namespace internal
 } // namespace LIBC_NAMESPACE_DECL
 
