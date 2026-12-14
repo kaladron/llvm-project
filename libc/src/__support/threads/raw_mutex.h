@@ -9,6 +9,7 @@
 #define LLVM_LIBC_SRC___SUPPORT_THREADS_RAW_MUTEX_H
 
 #include "hdr/errno_macros.h"
+#include "src/__support/CPP/atomic.h"
 #include "src/__support/CPP/optional.h"
 #include "src/__support/common.h"
 #include "src/__support/libc_assert.h"
@@ -16,6 +17,7 @@
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/optimization.h"
 #include "src/__support/threads/futex_utils.h"
+#include "src/__support/threads/single_threaded.h"
 #include "src/__support/threads/sleep.h"
 #include "src/__support/time/abs_timeout.h"
 
@@ -97,7 +99,18 @@ public:
     mutex->futex.store(UNLOCKED);
   }
   LIBC_INLINE constexpr RawMutex() : futex(UNLOCKED) {}
-  [[nodiscard]] LIBC_INLINE bool try_lock() {
+  // Process-shared callers must pass |is_pshared| = true. The single-threaded
+  // elision is unsafe across processes, even when neither process ever created
+  // a thread.
+  [[nodiscard]] LIBC_INLINE bool try_lock(bool is_pshared = false) {
+    if (!is_pshared && LIBC_UNLIKELY(is_single_threaded())) {
+      if (LIBC_LIKELY(futex.load(cpp::MemoryOrder::RELAXED) == UNLOCKED)) {
+        futex.store(LOCKED, cpp::MemoryOrder::RELAXED);
+        cpp::atomic_signal_fence(cpp::MemoryOrder::SEQ_CST);
+        return true;
+      }
+      return false;
+    }
     FutexWordType expected = UNLOCKED;
     // Use strong version since this is a one-time operation.
     return futex.compare_exchange_strong(
@@ -105,14 +118,22 @@ public:
   }
   LIBC_INLINE bool
   lock(cpp::optional<Futex::Timeout> timeout = cpp::nullopt,
-       bool is_shared = false,
+       bool is_pshared = false,
        unsigned spin_count = LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT) {
     // Timeout will not be checked if immediate lock is possible.
-    if (LIBC_LIKELY(try_lock()))
+    if (LIBC_LIKELY(try_lock(is_pshared)))
       return true;
-    return lock_slow(timeout, is_shared, spin_count);
+    return lock_slow(timeout, is_pshared, spin_count);
   }
   LIBC_INLINE bool unlock(bool is_pshared = false) {
+    if (!is_pshared && LIBC_UNLIKELY(is_single_threaded())) {
+      FutexWordType prev = futex.load(cpp::MemoryOrder::RELAXED);
+      if (LIBC_LIKELY(prev == LOCKED)) {
+        cpp::atomic_signal_fence(cpp::MemoryOrder::RELEASE);
+        futex.store(UNLOCKED, cpp::MemoryOrder::RELAXED);
+        return true;
+      }
+    }
     FutexWordType prev = futex.exchange(UNLOCKED, cpp::MemoryOrder::RELEASE);
     // if there is someone waiting, wake them up
     if (LIBC_UNLIKELY(prev == IN_CONTENTION))

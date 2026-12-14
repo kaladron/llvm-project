@@ -11,6 +11,18 @@ add_header_library(
 )
 
 add_header_library(
+  single_threaded
+  HDRS
+    single_threaded.h
+  DEPENDS
+    libc.hdr.stdint_proxy
+    libc.src.__support.CPP.atomic
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
+    libc.src.__support.macros.optimization
+)
+
+add_header_library(
   spin_lock
   HDRS
     spin_lock.h
@@ -86,9 +98,11 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
       raw_mutex.h
     DEPENDS
       .futex_utils
+      .single_threaded
       libc.src.__support.threads.sleep
       libc.src.__support.time.abs_timeout
       libc.src.__support.time.monotonicity
+      libc.src.__support.CPP.atomic
       libc.src.__support.CPP.optional
       libc.hdr.types.pid_t
   )

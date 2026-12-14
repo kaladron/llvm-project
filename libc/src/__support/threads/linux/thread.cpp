@@ -39,6 +39,7 @@
 #include "src/__support/threads/linux/futex_utils.h" // For FutexWordType
 #include "src/__support/threads/linux/futex_word.h"
 #include "src/__support/threads/linux/stack_size.h"
+#include "src/__support/threads/single_threaded.h"
 #include "src/__support/threads/thread_attributes.h"
 #include "src/__support/time/linux/cpu_clock.h"
 
@@ -287,6 +288,11 @@ int Thread::run(ThreadStyle style, ThreadRunner runner, void *arg, void *stack,
   start_args->thread_attrib = attrib;
   start_args->runner = runner;
   start_args->arg = arg;
+
+  // Transition out of single-threaded mode before spawning the first thread so
+  // neither parent nor child elides atomics. If clone() fails, the process
+  // conservatively stays multithreaded.
+  mark_process_multithreaded();
 
   auto clone_result = linux_syscalls::clone(
       start_thread, reinterpret_cast<void *>(adjusted_stack),

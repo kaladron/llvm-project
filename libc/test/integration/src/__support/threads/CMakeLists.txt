@@ -120,3 +120,43 @@ add_integration_test(
     libc.src.threads.thrd_create
     libc.src.threads.thrd_join
 )
+
+add_integration_test(
+  single_threaded_test
+  SUITE
+    libc-support-threads-integration-tests
+  SRCS
+    single_threaded_test.cpp
+  DEPENDS
+    libc.hdr.errno_macros
+    libc.hdr.pthread_macros
+    libc.hdr.sched_macros
+    libc.hdr.signal_macros
+    libc.hdr.stdint_proxy
+    libc.hdr.sys_mman_macros
+    libc.hdr.sys_wait_macros
+    libc.hdr.types.pid_t
+    libc.include.pthread
+    libc.src.__support.CPP.atomic
+    libc.src.__support.CPP.optional
+    libc.src.__support.CPP.scope
+    libc.src.__support.OSUtil.osutil
+    libc.src.__support.threads.futex_utils
+    libc.src.__support.threads.raw_mutex
+    libc.src.__support.threads.single_threaded
+    libc.src.pthread.pthread_create
+    libc.src.pthread.pthread_join
+    libc.src.pthread.pthread_mutex_destroy
+    libc.src.pthread.pthread_mutex_init
+    libc.src.pthread.pthread_mutex_trylock
+    libc.src.pthread.pthread_mutex_unlock
+    libc.src.pthread.pthread_mutexattr_destroy
+    libc.src.pthread.pthread_mutexattr_init
+    libc.src.pthread.pthread_mutexattr_setpshared
+    libc.src.sched.clone
+    libc.src.sched.sched_yield
+    libc.src.sys.mman.mmap
+    libc.src.sys.mman.munmap
+    libc.src.sys.wait.waitpid
+    libc.src.unistd.fork
+)

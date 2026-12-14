@@ -107,6 +107,22 @@ libc_support_library(
 )
 
 libc_support_library(
+    name = "single_threaded",
+    hdrs = ["single_threaded.h"],
+    deps = [
+        "//libc/src/__support/macros:attributes",
+        "//libc/src/__support/macros:config",
+    ] + select({
+        "//libc:full_build": [
+            "//libc/hdr:stdint_proxy",
+            "//libc/src/__support/CPP:atomic",
+            "//libc/src/__support/macros:optimization",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+libc_support_library(
     name = "identifier",
     hdrs = ["identifier.h"],
     deps = [
@@ -158,10 +174,12 @@ libc_support_library(
     deps = [
         ":futex_utils",
         ":linux_futex_utils",
+        ":single_threaded",
         ":sleep",
         "//libc/hdr:errno_macros",
         "//libc/src/__support:common",
         "//libc/src/__support:libc_assert",
+        "//libc/src/__support/CPP:atomic",
         "//libc/src/__support/CPP:optional",
         "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
@@ -329,6 +347,7 @@ libc_support_library(
         ":linux_stack_size",
         ":linux_tls",
         ":mutex",
+        ":single_threaded",
         ":thread_attributes",
         ":thread_headers",
         "//libc/config:app_h",

@@ -20,6 +20,7 @@
 #include "src/__support/libc_errno.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/threads/identifier.h"
+#include "src/__support/threads/single_threaded.h"
 #include <stdarg.h>
 
 namespace LIBC_NAMESPACE_DECL {
@@ -64,6 +65,12 @@ LLVM_LIBC_FUNCTION(int, clone,
   bool clone_settls = flags & CLONE_SETTLS;
   bool clone_vm = flags & CLONE_VM;
   bool clone_vfork = flags & CLONE_VFORK;
+  // Transition out of single-threaded mode before spawning a shared-VM child so
+  // neither parent nor child elides atomics. If clone() fails, the process
+  // conservatively stays multithreaded.
+  if (clone_vm)
+    mark_process_multithreaded();
+
   bool should_clear_tid = !clone_settls && (!clone_vm || clone_vfork);
 
   pid_t tid_of_parent;
