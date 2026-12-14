@@ -13,6 +13,7 @@ add_entrypoint_object(
     libc.src.__support.libc_errno
     libc.src.__support.macros.config
     libc.src.__support.threads.identifier
+    libc.src.__support.threads.single_threaded
     libc.src.errno.errno
 )
 

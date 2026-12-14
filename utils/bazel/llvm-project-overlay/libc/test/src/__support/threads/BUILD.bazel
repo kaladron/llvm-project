@@ -34,16 +34,46 @@ libc_test(
 )
 
 libc_test(
+    name = "identifier_test",
+    srcs = ["identifier_test.cpp"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//libc/hdr/types:pid_t",
+        "//libc/src/__support/OSUtil/linux/syscall_wrappers:gettid",
+        "//libc/src/__support/macros/properties:os",
+        "//libc/src/__support/threads:identifier",
+    ] + select({
+        "//libc:full_build": [
+            "//libc/hdr:stdint_proxy",
+            "//libc/src/__support/CPP:scope",
+            "//libc/src/__support/threads:single_threaded",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+libc_test(
     name = "raw_mutex_test",
     srcs = ["linux/raw_mutex_test.cpp"],
     deps = [
+        "//libc/hdr:errno_macros",
         "//libc/hdr:signal_macros",
+        "//libc/hdr:stdint_proxy",
         "//libc/hdr:sys_mman_macros",
+        "//libc/hdr:sys_wait_macros",
+        "//libc/hdr/types:pid_t",
         "//libc/include:llvm_libc_macros_time_macros",
         "//libc/src/__support/CPP:atomic",
+        "//libc/src/__support/CPP:optional",
+        "//libc/src/__support/CPP:scope",
         "//libc/src/__support/OSUtil:exit",
         "//libc/src/__support/OSUtil:syscall",
+        "//libc/src/__support/OSUtil/linux/syscall_wrappers:wait4",
         "//libc/src/__support/threads:raw_mutex",
+        "//libc/src/__support/threads:single_threaded",
         "//libc/src/__support/threads:sleep",
         "//libc/src/__support/time:clock_gettime",
         "//libc/src/sys/mman:mmap",

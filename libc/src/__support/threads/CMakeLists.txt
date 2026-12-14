@@ -11,6 +11,18 @@ add_header_library(
 )
 
 add_header_library(
+  single_threaded
+  HDRS
+    single_threaded.h
+  DEPENDS
+    libc.hdr.stdint_proxy
+    libc.src.__support.CPP.atomic
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
+    libc.src.__support.macros.optimization
+)
+
+add_header_library(
   spin_lock
   HDRS
     spin_lock.h
@@ -86,9 +98,11 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
       raw_mutex.h
     DEPENDS
       .futex_utils
+      .single_threaded
       libc.src.__support.threads.sleep
       libc.src.__support.time.abs_timeout
       libc.src.__support.time.monotonicity
+      libc.src.__support.CPP.atomic
       libc.src.__support.CPP.optional
       libc.hdr.types.pid_t
   )
@@ -122,6 +136,7 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
     DEPENDS
       .raw_mutex
       libc.src.__support.CPP.atomic
+      libc.src.__support.threads.identifier
   )
 
   add_header_library(
@@ -222,7 +237,22 @@ if(TARGET libc.src.__support.threads.futex_utils)
 endif()
 
 if(LLVM_LIBC_FULL_BUILD)
-  set(identifier_dependency_on_thread libc.src.__support.threads.thread)
+  set(identifier_dependency_on_tcb
+    libc.src.__support.threads.single_threaded
+    libc.src.__support.threads.tcb
+    libc.src.__support.threads.thread_attributes
+  )
+endif()
+
+if(TARGET libc.src.__support.OSUtil.linux.syscall_wrappers.gettid)
+  set(identifier_syscall_dep
+    libc.src.__support.OSUtil.linux.syscall_wrappers.gettid
+  )
+else()
+  set(identifier_syscall_dep
+    libc.src.__support.OSUtil.osutil
+    libc.include.sys_syscall
+  )
 endif()
 
 add_header_library(
@@ -230,9 +260,12 @@ add_header_library(
   HDRS
     identifier.h
   DEPENDS
-    libc.src.__support.OSUtil.osutil
-    libc.src.__support.common
-    libc.include.sys_syscall
+    ${identifier_syscall_dep}
+    ${identifier_dependency_on_tcb}
     libc.hdr.types.pid_t
-    ${identifier_dependency_on_thread}
+    libc.src.__support.CPP.atomic
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
+    libc.src.__support.macros.optimization
+    libc.src.__support.macros.properties.os
 )
