@@ -128,7 +128,7 @@ public:
 
   LIBC_INLINE MutexError try_lock() {
     return lock_impl([this] {
-      if (this->RawMutex::try_lock())
+      if (this->RawMutex::try_lock(this->pshared))
         return MutexError::NONE;
       return MutexError::BUSY;
     });

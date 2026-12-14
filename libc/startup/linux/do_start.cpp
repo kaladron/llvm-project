@@ -20,6 +20,7 @@
 #include "src/__support/OSUtil/syscall.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/threads/linux/futex_utils.h"
+#include "src/__support/threads/single_threaded.h"
 #include "src/__support/threads/stack_size.h"
 #include "src/__support/threads/tcb.h"
 #include "src/__support/threads/thread.h"
@@ -207,6 +208,7 @@ static TLSDescriptor tls;
     linux_syscalls::exit_group(1);
 
   get_tcb(tls.tp)->attrib = &main_thread_attrib;
+  mark_process_single_threaded();
 
   // This needs to happen before the init array callbacks, as global
   // constructors can already create threads.
