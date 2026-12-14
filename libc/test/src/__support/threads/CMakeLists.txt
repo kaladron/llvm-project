@@ -25,6 +25,28 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.callonce)
   )
 endif()
 
+if(LIBC_TARGET_OS_IS_LINUX AND TARGET libc.src.__support.threads.identifier)
+  set(identifier_test_extra_deps "")
+  if(LLVM_LIBC_FULL_BUILD AND TARGET libc.src.__support.threads.tcb)
+    list(APPEND identifier_test_extra_deps
+      libc.src.__support.CPP.atomic
+      libc.src.__support.threads.tcb
+    )
+  endif()
+  add_libc_test(
+    identifier_test
+    SUITE
+      libc-support-threads-tests
+    SRCS
+      identifier_test.cpp
+    DEPENDS
+      libc.hdr.types.pid_t
+      libc.src.__support.OSUtil.linux.syscall_wrappers.gettid
+      libc.src.__support.threads.identifier
+      ${identifier_test_extra_deps}
+  )
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${LIBC_TARGET_OS})
   add_subdirectory(${LIBC_TARGET_OS})
 endif()

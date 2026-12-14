@@ -111,11 +111,22 @@ libc_support_library(
     hdrs = ["identifier.h"],
     deps = [
         "//libc/hdr/types:pid_t",
-        "//libc/src/__support/OSUtil:syscall",
+        "//libc/src/__support/CPP:atomic",
+        "//libc/src/__support/macros:attributes",
+        "//libc/src/__support/macros:config",
         "//libc/src/__support/macros:optimization",
+        "//libc/src/__support/macros/properties:os",
     ] + select({
+        "@platforms//os:linux": [
+            "//libc/src/__support/OSUtil/linux/syscall_wrappers:gettid",
+        ],
+        "//conditions:default": [
+            "//libc/src/__support/OSUtil:syscall",
+        ],
+    }) + select({
         "//libc:full_build": [
-            ":thread_headers",
+            ":tcb",
+            ":thread_attributes",
         ],
         "//conditions:default": [],
     }),
@@ -225,6 +236,7 @@ libc_support_library(
         ":thread_attributes",
         "//libc/hdr:offsetof_macros",
         "//libc/hdr:stdint_proxy",
+        "//libc/src/__support/CPP:atomic",
         "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
         "//libc/src/__support/macros/properties:architectures",

@@ -54,6 +54,9 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.tcb)
       tcb.h
     DEPENDS
       .${LIBC_TARGET_OS}.tcb
+      libc.src.__support.CPP.atomic
+      libc.src.__support.macros.attributes
+      libc.src.__support.macros.config
       libc.src.__support.macros.properties.os
   )
 endif()
@@ -122,6 +125,7 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
     DEPENDS
       .raw_mutex
       libc.src.__support.CPP.atomic
+      libc.src.__support.threads.identifier
   )
 
   add_header_library(
@@ -221,8 +225,22 @@ if(TARGET libc.src.__support.threads.futex_utils)
   )
 endif()
 
-if(LLVM_LIBC_FULL_BUILD)
-  set(identifier_dependency_on_thread libc.src.__support.threads.thread)
+if(LLVM_LIBC_FULL_BUILD AND TARGET libc.src.__support.threads.tcb)
+  set(identifier_dependency_on_tcb
+    libc.src.__support.threads.tcb
+    libc.src.__support.threads.thread_attributes
+  )
+endif()
+
+if(TARGET libc.src.__support.OSUtil.linux.syscall_wrappers.gettid)
+  set(identifier_syscall_dep
+    libc.src.__support.OSUtil.linux.syscall_wrappers.gettid
+  )
+else()
+  set(identifier_syscall_dep
+    libc.src.__support.OSUtil.osutil
+    libc.include.sys_syscall
+  )
 endif()
 
 add_header_library(
@@ -230,9 +248,12 @@ add_header_library(
   HDRS
     identifier.h
   DEPENDS
-    libc.src.__support.OSUtil.osutil
-    libc.src.__support.common
-    libc.include.sys_syscall
+    ${identifier_syscall_dep}
+    ${identifier_dependency_on_tcb}
     libc.hdr.types.pid_t
-    ${identifier_dependency_on_thread}
+    libc.src.__support.CPP.atomic
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
+    libc.src.__support.macros.optimization
+    libc.src.__support.macros.properties.os
 )

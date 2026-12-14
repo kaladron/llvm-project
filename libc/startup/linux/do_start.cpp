@@ -207,6 +207,7 @@ static TLSDescriptor tls;
     linux_syscalls::exit_group(1);
 
   get_tcb(tls.tp)->attrib = &main_thread_attrib;
+  mark_libc_tcb_initialized();
 
   // This needs to happen before the init array callbacks, as global
   // constructors can already create threads.
