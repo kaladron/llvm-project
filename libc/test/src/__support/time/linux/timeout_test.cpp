@@ -214,3 +214,84 @@ TEST(LlvmLibcSupportLinuxTimeoutTest, ConvertClockFailure) {
   EXPECT_LT(converted->tv_nsec,
             static_cast<decltype(converted->tv_nsec)>(1_s_ns));
 }
+
+TEST(LlvmLibcSupportLinuxTimeoutTest, TimespecGe) {
+  using LIBC_NAMESPACE::internal::timespec_ge;
+
+  static_assert(timespec_ge(timespec{10, 0}, timespec{10, 0}));
+  static_assert(timespec_ge(timespec{10, 5}, timespec{10, 4}));
+  static_assert(!timespec_ge(timespec{10, 4}, timespec{10, 5}));
+  static_assert(timespec_ge(timespec{11, 0}, timespec{10, 999999999}));
+  static_assert(!timespec_ge(timespec{10, 999999999}, timespec{11, 0}));
+  static_assert(timespec_ge(timespec{-1, 5}, timespec{-2, 999999999}));
+  static_assert(!timespec_ge(timespec{-2, 999999999}, timespec{-1, 0}));
+
+  struct Case {
+    timespec a;
+    timespec b;
+    bool expected;
+  };
+  const Case cases[] = {
+      {timespec{0, 0}, timespec{0, 0}, true},
+      {timespec{5, 100}, timespec{5, 100}, true},
+      {timespec{5, 101}, timespec{5, 100}, true},
+      {timespec{5, 99}, timespec{5, 100}, false},
+      {timespec{6, 0}, timespec{5, 999999999}, true},
+      {timespec{5, 999999999}, timespec{6, 0}, false},
+      {timespec{-1, 0}, timespec{-2, 500}, true},
+      {timespec{-2, 500}, timespec{-1, 0}, false},
+  };
+  for (const Case &c : cases)
+    EXPECT_EQ(timespec_ge(c.a, c.b), c.expected);
+}
+
+TEST(LlvmLibcSupportLinuxTimeoutTest, CheckTimeoutStatus) {
+  using LIBC_NAMESPACE::internal::check_timeout_status;
+  using LIBC_NAMESPACE::internal::timeout_status_from_clock;
+  using LIBC_NAMESPACE::internal::TimeoutCheck;
+
+  static_assert(
+      timeout_status_from_clock(false, timespec{0, 0}, timespec{0, 0}) ==
+      TimeoutCheck::ClockFailed);
+  static_assert(
+      timeout_status_from_clock(true, timespec{10, 5}, timespec{10, 5}) ==
+      TimeoutCheck::Expired);
+  static_assert(
+      timeout_status_from_clock(true, timespec{10, 6}, timespec{10, 5}) ==
+      TimeoutCheck::Expired);
+  static_assert(
+      timeout_status_from_clock(true, timespec{10, 4}, timespec{10, 5}) ==
+      TimeoutCheck::Pending);
+
+  EXPECT_EQ(timeout_status_from_clock(false, timespec{0, 0}, timespec{0, 0}),
+            TimeoutCheck::ClockFailed);
+  EXPECT_EQ(timeout_status_from_clock(true, timespec{10, 5}, timespec{10, 5}),
+            TimeoutCheck::Expired);
+  EXPECT_EQ(timeout_status_from_clock(true, timespec{10, 4}, timespec{10, 5}),
+            TimeoutCheck::Pending);
+
+  auto mono_expired = AbsTimeout::from_timespec(timespec{0, 0}, false);
+  ASSERT_TRUE(mono_expired.has_value());
+  EXPECT_EQ(check_timeout_status(*mono_expired), TimeoutCheck::Expired);
+
+  auto rt_expired = AbsTimeout::from_timespec(timespec{0, 0}, true);
+  ASSERT_TRUE(rt_expired.has_value());
+  EXPECT_EQ(check_timeout_status(*rt_expired), TimeoutCheck::Expired);
+
+  timespec mono_now{};
+  ASSERT_TRUE(
+      LIBC_NAMESPACE::internal::clock_gettime(CLOCK_MONOTONIC, &mono_now)
+          .has_value());
+  mono_now.tv_sec += 60;
+  auto mono_pending = AbsTimeout::from_timespec(mono_now, false);
+  ASSERT_TRUE(mono_pending.has_value());
+  EXPECT_EQ(check_timeout_status(*mono_pending), TimeoutCheck::Pending);
+
+  timespec rt_now{};
+  ASSERT_TRUE(LIBC_NAMESPACE::internal::clock_gettime(CLOCK_REALTIME, &rt_now)
+                  .has_value());
+  rt_now.tv_sec += 60;
+  auto rt_pending = AbsTimeout::from_timespec(rt_now, true);
+  ASSERT_TRUE(rt_pending.has_value());
+  EXPECT_EQ(check_timeout_status(*rt_pending), TimeoutCheck::Pending);
+}

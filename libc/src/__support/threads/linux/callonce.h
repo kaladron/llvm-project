@@ -43,7 +43,7 @@ LIBC_NOINLINE LIBC_COLD int callonce_slowpath(CallOnceFlag *flag,
                                     cpp::MemoryOrder::ACQUIRE)) {
     callback();
     if (flag->exchange(FINISH, cpp::MemoryOrder::RELEASE) == WAITING)
-      flag->notify_all();
+      flag->wake_all();
     return 0;
   }
 
@@ -54,7 +54,7 @@ LIBC_NOINLINE LIBC_COLD int callonce_slowpath(CallOnceFlag *flag,
                                status, WAITING, cpp::MemoryOrder::ACQUIRE,
                                cpp::MemoryOrder::ACQUIRE))
       continue;
-    flag->wait(WAITING);
+    flag->wait_best_effort(WAITING);
     status = flag->load(cpp::MemoryOrder::ACQUIRE);
   }
   return 0;

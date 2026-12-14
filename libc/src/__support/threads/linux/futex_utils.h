@@ -14,6 +14,9 @@
 #ifndef LLVM_LIBC_SRC___SUPPORT_THREADS_LINUX_FUTEX_UTILS_H
 #define LLVM_LIBC_SRC___SUPPORT_THREADS_LINUX_FUTEX_UTILS_H
 
+#include "hdr/errno_macros.h"
+#include "hdr/stdint_proxy.h"
+#include "hdr/types/struct_timespec.h"
 #include "src/__support/CPP/atomic.h"
 #include "src/__support/CPP/limits.h"
 #include "src/__support/CPP/optional.h"
@@ -21,9 +24,11 @@
 #include "src/__support/error_or.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
+#include "src/__support/macros/optimization.h"
+#include "src/__support/threads/futex_wait_outcome.h"
 #include "src/__support/threads/linux/futex_word.h"
+#include "src/__support/threads/sleep.h"
 #include "src/__support/time/abs_timeout.h"
-#include <linux/errno.h>
 #include <linux/futex.h>
 #if defined(SYS_futex_time64)
 #include <linux/time_types.h>
@@ -42,54 +47,79 @@ static_assert(
 // What wait() does when a signal handler interrupts the futex wait.
 enum class FutexSigAction { Restart, Exit };
 
-class Futex : public cpp::Atomic<FutexWordType> {
-public:
-  using Timeout = internal::AbsTimeout;
-  LIBC_INLINE constexpr Futex(FutexWordType value)
-      : cpp::Atomic<FutexWordType>(value) {}
-  LIBC_INLINE Futex &operator=(FutexWordType value) {
-    cpp::Atomic<FutexWordType>::store(value);
-    return *this;
-  }
-  LIBC_INLINE ErrorOr<int>
-  wait(FutexWordType expected, cpp::optional<Timeout> timeout = cpp::nullopt,
-       bool is_shared = false,
-       FutexSigAction sig_action = FutexSigAction::Restart) {
-    // use bitset variants to enforce abs_time
-    uint32_t op = is_shared ? FUTEX_WAIT_BITSET : FUTEX_WAIT_BITSET_PRIVATE;
-    if (timeout && timeout->is_realtime()) {
-      op |= FUTEX_CLOCK_REALTIME;
-    }
-    for (;;) {
-      if (this->load(cpp::MemoryOrder::RELAXED) != expected)
-        return 0;
+struct FutexTestAccess;
 
-      void *timeout_ptr = nullptr;
+class Futex : public cpp::Atomic<FutexWordType> {
+  friend struct FutexTestAccess;
+
+  template <typename SyscallFn>
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_untimed_outcome_with_syscall(FutexWordType expected, bool is_shared,
+                                    FutexSigAction sig_action,
+                                    SyscallFn &&do_syscall) {
+    uint32_t op = is_shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE;
+    while (this->load(cpp::MemoryOrder::RELAXED) == expected) {
+      int ret = do_syscall(
+          /*syscall_number=*/FUTEX_SYSCALL_ID,
+          /*futex_addr=*/this,
+          /*op=*/op,
+          /*expected=*/expected,
+          /*timeout=*/nullptr,
+          /*ignored=*/nullptr,
+          /*ignored=*/0);
+      if (ret == -EINTR) {
+        if (sig_action == FutexSigAction::Exit)
+          return cpp::unexpected(EINTR);
+        continue;
+      }
+      static_assert(EAGAIN == EWOULDBLOCK,
+                    "Linux expects EAGAIN == EWOULDBLOCK");
+      if (ret == -EAGAIN)
+        return FutexWaitOutcome::ValueChanged;
+      if (ret < 0)
+        return cpp::unexpected(-ret);
+      return FutexWaitOutcome::Woken;
+    }
+    return FutexWaitOutcome::ValueChanged;
+  }
+
+  template <typename SyscallFn>
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome> wait_outcome_with_syscall(
+      FutexWordType expected, cpp::optional<internal::AbsTimeout> timeout,
+      bool is_shared, FutexSigAction sig_action, SyscallFn &&do_syscall) {
+    if (!timeout.has_value()) {
+      return wait_untimed_outcome_with_syscall(expected, is_shared, sig_action,
+                                               do_syscall);
+    }
+    // Use bitset variants to enforce absolute timeout semantics.
+    uint32_t op = is_shared ? FUTEX_WAIT_BITSET : FUTEX_WAIT_BITSET_PRIVATE;
+    if (timeout->is_realtime())
+      op |= FUTEX_CLOCK_REALTIME;
+
+    const void *timeout_ptr = nullptr;
 #if defined(SYS_futex_time64)
-      __kernel_timespec ts64;
-      if (timeout) {
-        // If timespec has the same size and layout as __kernel_timespec, we can
-        // pass a pointer to it directly.
-        if constexpr (sizeof(timespec) == sizeof(__kernel_timespec)) {
-          timeout_ptr = const_cast<timespec *>(&timeout->get_timespec());
-        } else {
-          // Otherwise (e.g. 32-bit platforms with 32-bit time_t), the 64-bit
-          // futex syscall (SYS_futex_time64) still expects a 64-bit timespec.
-          // We must convert it to avoid passing a mismatching structure size.
-          ts64.tv_sec = timeout->get_timespec().tv_sec;
-          ts64.tv_nsec = timeout->get_timespec().tv_nsec;
-          timeout_ptr = &ts64;
-        }
-      }
+    __kernel_timespec ts64;
+    // Pass the timespec pointer directly only when both overall size and
+    // individual field widths match __kernel_timespec (on 32-bit _TIME_BITS=64
+    // overlay builds, tv_nsec is 32-bit long + 4 bytes of padding).
+    if constexpr (sizeof(timespec) == sizeof(__kernel_timespec) &&
+                  sizeof(timespec::tv_sec) ==
+                      sizeof(__kernel_timespec::tv_sec) &&
+                  sizeof(timespec::tv_nsec) ==
+                      sizeof(__kernel_timespec::tv_nsec)) {
+      timeout_ptr = &timeout->get_timespec();
+    } else {
+      ts64.tv_sec = timeout->get_timespec().tv_sec;
+      ts64.tv_nsec = timeout->get_timespec().tv_nsec;
+      timeout_ptr = &ts64;
+    }
 #else
-      timespec ts;
-      if (timeout) {
-        ts = timeout->get_timespec();
-        timeout_ptr = &ts;
-      }
+    timespec ts = timeout->get_timespec();
+    timeout_ptr = &ts;
 #endif
 
-      int ret = syscall_impl<int>(
+    while (this->load(cpp::MemoryOrder::RELAXED) == expected) {
+      int ret = do_syscall(
           /*syscall_number=*/FUTEX_SYSCALL_ID,
           /*futex_addr=*/this,
           /*op=*/op,
@@ -98,8 +128,8 @@ public:
           /*ignored=*/nullptr,
           /*bitset=*/FUTEX_BITSET_MATCH_ANY);
 
-      // continue waiting if interrupted, unless the caller asks to be notified;
-      // otherwise return the result which should normally be 0 or -ETIMEOUT.
+      // Continue waiting if interrupted unless the caller asks to be notified;
+      // otherwise map the syscall result to a FutexWaitOutcome or error.
       if (ret == -EINTR) {
         if (sig_action == FutexSigAction::Restart)
           continue;
@@ -108,14 +138,95 @@ public:
 
       // EAGAIN and EWOULDBLOCK will be treated as a normal finish, as the value
       // has changed.
-      if (ret == -EAGAIN || ret == -EWOULDBLOCK)
-        return 0;
+      static_assert(EAGAIN == EWOULDBLOCK,
+                    "Linux expects EAGAIN == EWOULDBLOCK");
+      if (ret == -EAGAIN)
+        return FutexWaitOutcome::ValueChanged;
 
       if (ret < 0)
         return cpp::unexpected(-ret);
-      return ret;
+      return FutexWaitOutcome::Woken;
+    }
+    return FutexWaitOutcome::ValueChanged;
+  }
+
+  template <typename YieldFn>
+  LIBC_INLINE static void
+  yield_on_unexpected_error_with_fn(int err, YieldFn &&do_yield) {
+    if (LIBC_UNLIKELY(err != ETIMEDOUT && err != EINTR))
+      do_yield();
+  }
+
+  template <typename SyscallFn, typename YieldFn>
+  LIBC_INLINE void
+  wait_best_effort_with_hooks(FutexWordType expected, bool is_shared,
+                              SyscallFn &&do_syscall, YieldFn &&do_yield) {
+    if (LIBC_UNLIKELY(
+            !wait_untimed_outcome_with_syscall(
+                 expected, is_shared, FutexSigAction::Restart, do_syscall)
+                 .has_value())) {
+      do_yield();
     }
   }
+
+public:
+  using Timeout = internal::AbsTimeout;
+  LIBC_INLINE constexpr Futex(FutexWordType value)
+      : cpp::Atomic<FutexWordType>(value) {}
+  LIBC_INLINE Futex &operator=(FutexWordType value) {
+    cpp::Atomic<FutexWordType>::store(value);
+    return *this;
+  }
+
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_untimed_outcome(FutexWordType expected, bool is_shared = false,
+                       FutexSigAction sig_action = FutexSigAction::Restart) {
+    return wait_untimed_outcome_with_syscall(
+        expected, is_shared, sig_action,
+        [](long nr, auto... args) { return syscall_impl<int>(nr, args...); });
+  }
+
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_outcome(FutexWordType expected,
+               cpp::optional<Timeout> timeout = cpp::nullopt,
+               bool is_shared = false,
+               FutexSigAction sig_action = FutexSigAction::Restart) {
+    return wait_outcome_with_syscall(
+        expected, timeout, is_shared, sig_action,
+        [](long nr, auto... args) { return syscall_impl<int>(nr, args...); });
+  }
+
+  LIBC_INLINE ErrorOr<int>
+  wait(FutexWordType expected, cpp::optional<Timeout> timeout = cpp::nullopt,
+       bool is_shared = false,
+       FutexSigAction sig_action = FutexSigAction::Restart) {
+    ErrorOr<FutexWaitOutcome> res =
+        wait_outcome(expected, timeout, is_shared, sig_action);
+    if (!res.has_value())
+      return cpp::unexpected(res.error());
+    return 0;
+  }
+
+  // Yields on persistent unexpected kernel/seccomp errors (errors other than
+  // ETIMEDOUT and EINTR). wait_outcome(), wait_untimed_outcome(), and wait()
+  // do not yield or back off on errors; looping callers without their own
+  // backoff should call this helper on !res.has_value() so persistent syscall
+  // rejections cannot spin-starve a holder.
+  LIBC_INLINE static void yield_on_unexpected_error(int err) {
+    yield_on_unexpected_error_with_fn(err, [] { yield_thread(); });
+  }
+
+  // Best-effort untimed wait for internal synchronisation loops. Restarts on
+  // -EINTR after re-checking |expected|, and yields on persistent unexpected
+  // kernel/seccomp errors.
+  LIBC_INLINE void wait_best_effort(FutexWordType expected,
+                                    bool is_shared = false) {
+    wait_best_effort_with_hooks(
+        expected, is_shared,
+        [](long nr, auto... args) { return syscall_impl<int>(nr, args...); },
+        [] { yield_thread(); });
+  }
+
   LIBC_INLINE ErrorOr<int> notify_one(bool is_shared = false) {
     int ret = syscall_impl<int>(
         /*syscall_number=*/FUTEX_SYSCALL_ID,
@@ -129,6 +240,11 @@ public:
       return cpp::unexpected(-ret);
     return ret;
   }
+
+  LIBC_INLINE void wake_one(bool is_shared = false) {
+    (void)notify_one(is_shared);
+  }
+
   LIBC_INLINE ErrorOr<int> notify_all(bool is_shared = false) {
     int ret = syscall_impl<int>(
         /*syscall_number=*/FUTEX_SYSCALL_ID,
@@ -141,6 +257,10 @@ public:
     if (ret < 0)
       return cpp::unexpected(-ret);
     return ret;
+  }
+
+  LIBC_INLINE void wake_all(bool is_shared = false) {
+    (void)notify_all(is_shared);
   }
   // Atomically store |value| and wake all waiters. Unlike store() followed by
   // notify_all(), the kernel does both while holding the futex queue lock, so

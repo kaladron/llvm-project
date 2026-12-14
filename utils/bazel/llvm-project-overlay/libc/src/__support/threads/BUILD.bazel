@@ -68,6 +68,14 @@ libc_support_library(
 )
 
 libc_support_library(
+    name = "futex_wait_outcome",
+    hdrs = ["futex_wait_outcome.h"],
+    deps = [
+        "//libc/src/__support/macros:config",
+    ],
+)
+
+libc_support_library(
     name = "futex_utils",
     hdrs = ["futex_utils.h"],
     deps = select({
@@ -84,7 +92,11 @@ libc_support_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":futex_wait_outcome",
         ":linux_futex_word_type",
+        ":sleep",
+        "//libc/hdr:errno_macros",
+        "//libc/hdr:stdint_proxy",
         "//libc/hdr/types:struct_timespec",
         "//libc/src/__support:error_or",
         "//libc/src/__support/CPP:atomic",
@@ -93,6 +105,7 @@ libc_support_library(
         "//libc/src/__support/OSUtil:syscall",
         "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
+        "//libc/src/__support/macros:optimization",
         "//libc/src/__support/time",
     ],
 )
@@ -103,7 +116,12 @@ libc_support_library(
     deps = [
         "//libc/src/__support/macros:attributes",
         "//libc/src/__support/macros:config",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//libc/src/__support/OSUtil/linux/syscall_wrappers:sched_yield",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 libc_support_library(
@@ -173,11 +191,13 @@ libc_support_library(
     }),
     deps = [
         ":futex_utils",
+        ":futex_wait_outcome",
         ":linux_futex_utils",
         ":single_threaded",
         ":sleep",
         "//libc/hdr:errno_macros",
         "//libc/src/__support:common",
+        "//libc/src/__support:error_or",
         "//libc/src/__support:libc_assert",
         "//libc/src/__support/CPP:atomic",
         "//libc/src/__support/CPP:optional",
@@ -185,6 +205,7 @@ libc_support_library(
         "//libc/src/__support/macros:config",
         "//libc/src/__support/macros:optimization",
         "//libc/src/__support/time",
+        "//libc/src/__support/time:clock_gettime",
     ],
 )
 

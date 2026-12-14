@@ -17,6 +17,13 @@
 
 namespace LIBC_NAMESPACE_DECL {
 namespace internal {
+
+// Returns true when normalised timestamp |a| is at or after |b|.
+LIBC_INLINE constexpr bool timespec_ge(timespec a, timespec b) {
+  return a.tv_sec > b.tv_sec ||
+         (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
+}
+
 // We use AbsTimeout to remind ourselves that the timeout is an absolute time.
 // This is a simple wrapper around the timespec struct that also keeps track of
 // whether the time is in realtime or monotonic time.

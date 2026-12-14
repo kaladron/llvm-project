@@ -10,12 +10,14 @@
 #define LLVM_LIBC_SRC___SUPPORT_TIME_MONOTONICITY_H
 
 #include "hdr/time_macros.h"
+#include "hdr/types/clockid_t.h"
 #include "hdr/types/struct_timespec.h"
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/time/abs_timeout.h"
 #include "src/__support/time/clock_conversion.h"
+#include "src/__support/time/clock_gettime.h"
 
 namespace LIBC_NAMESPACE_DECL {
 namespace internal {
@@ -48,6 +50,25 @@ LIBC_INLINE void ensure_monotonicity(AbsTimeout &timeout) {
     timeout = *res;
   }
 }
+
+enum class TimeoutCheck { Pending, Expired, ClockFailed };
+
+LIBC_INLINE constexpr TimeoutCheck
+timeout_status_from_clock(bool clock_ok, timespec now, timespec deadline) {
+  if (!clock_ok)
+    return TimeoutCheck::ClockFailed;
+  return timespec_ge(now, deadline) ? TimeoutCheck::Expired
+                                    : TimeoutCheck::Pending;
+}
+
+LIBC_INLINE TimeoutCheck check_timeout_status(const AbsTimeout &timeout) {
+  timespec now{};
+  clockid_t clk = timeout.is_realtime() ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+  return timeout_status_from_clock(
+      internal::clock_gettime(clk, &now).has_value(), now,
+      timeout.get_timespec());
+}
+
 } // namespace internal
 } // namespace LIBC_NAMESPACE_DECL
 

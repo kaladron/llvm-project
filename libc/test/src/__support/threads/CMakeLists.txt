@@ -1,6 +1,21 @@
 add_libc_testsuite(libc-support-threads-tests PARENT libc-support-tests)
 
 if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
+  set(futex_utils_test_deps
+    libc.hdr.errno_macros
+    libc.src.__support.CPP.optional
+    libc.src.__support.threads.futex_utils
+  )
+  if(LIBC_TARGET_OS STREQUAL "linux")
+    list(APPEND futex_utils_test_deps
+      libc.hdr.stdint_proxy
+      libc.hdr.types.struct_timespec
+      libc.src.__support.CPP.atomic
+      libc.src.__support.error_or
+      libc.src.__support.threads.futex_wait_outcome
+      libc.src.__support.time.abs_timeout
+    )
+  endif()
   add_libc_test(
     futex_utils_test
     SUITE
@@ -8,7 +23,7 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
     SRCS
       futex_utils_test.cpp
     DEPENDS
-      libc.src.__support.threads.futex_utils
+      ${futex_utils_test_deps}
   )
 endif()
 

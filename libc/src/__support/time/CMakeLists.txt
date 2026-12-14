@@ -77,7 +77,9 @@ add_header_library(
   DEPENDS
     .abs_timeout
     .clock_conversion
+    .clock_gettime
     libc.hdr.time_macros
+    libc.hdr.types.clockid_t
     libc.hdr.types.struct_timespec
     libc.src.__support.libc_assert
     libc.src.__support.macros.attributes

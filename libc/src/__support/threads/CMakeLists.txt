@@ -4,10 +4,30 @@ add_header_library(
     mutex_common.h
 )
 
+set(sleep_deps
+  libc.src.__support.macros.attributes
+  libc.src.__support.macros.config
+)
+if(TARGET libc.src.__support.OSUtil.linux.syscall_wrappers.sched_yield)
+  list(APPEND sleep_deps
+    libc.src.__support.OSUtil.linux.syscall_wrappers.sched_yield
+  )
+endif()
+
 add_header_library(
   sleep
   HDRS
     sleep.h
+  DEPENDS
+    ${sleep_deps}
+)
+
+add_header_library(
+  futex_wait_outcome
+  HDRS
+    futex_wait_outcome.h
+  DEPENDS
+    libc.src.__support.macros.config
 )
 
 add_header_library(
@@ -98,13 +118,21 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
       raw_mutex.h
     DEPENDS
       .futex_utils
+      .futex_wait_outcome
       .single_threaded
+      libc.hdr.errno_macros
+      libc.hdr.types.pid_t
+      libc.src.__support.CPP.atomic
+      libc.src.__support.CPP.optional
+      libc.src.__support.common
+      libc.src.__support.error_or
+      libc.src.__support.libc_assert
+      libc.src.__support.macros.attributes
+      libc.src.__support.macros.config
+      libc.src.__support.macros.optimization
       libc.src.__support.threads.sleep
       libc.src.__support.time.abs_timeout
       libc.src.__support.time.monotonicity
-      libc.src.__support.CPP.atomic
-      libc.src.__support.CPP.optional
-      libc.hdr.types.pid_t
   )
 
   add_header_library(

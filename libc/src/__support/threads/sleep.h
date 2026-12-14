@@ -11,6 +11,9 @@
 
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
+#if defined(__linux__)
+#include "src/__support/OSUtil/linux/syscall_wrappers/sched_yield.h"
+#endif
 
 namespace LIBC_NAMESPACE_DECL {
 
@@ -29,6 +32,16 @@ LIBC_INLINE void sleep_briefly() {
   asm volatile("isb\n" ::: "memory");
 #else
   // Simply do nothing if sleeping isn't supported on this platform.
+#endif
+}
+
+/// Yield the processor to another runnable thread. Falls back to a CPU spin
+/// hint on platforms without a scheduler yield wrapper. Errors are ignored.
+LIBC_INLINE void yield_thread() {
+#if defined(__linux__)
+  (void)linux_syscalls::sched_yield();
+#else
+  sleep_briefly();
 #endif
 }
 

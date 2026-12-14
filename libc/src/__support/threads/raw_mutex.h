@@ -12,19 +12,18 @@
 #include "src/__support/CPP/atomic.h"
 #include "src/__support/CPP/optional.h"
 #include "src/__support/common.h"
+#include "src/__support/error_or.h"
 #include "src/__support/libc_assert.h"
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/config.h"
 #include "src/__support/macros/optimization.h"
 #include "src/__support/threads/futex_utils.h"
+#include "src/__support/threads/futex_wait_outcome.h"
 #include "src/__support/threads/single_threaded.h"
 #include "src/__support/threads/sleep.h"
 #include "src/__support/time/abs_timeout.h"
-
-// TODO(bojle): check this for darwin impl
-#ifdef LIBC_COPT_TIMEOUT_ENSURE_MONOTONICITY
+// TODO: verify monotonicity.h and clock_gettime on Darwin.
 #include "src/__support/time/monotonicity.h"
-#endif
 
 #ifndef LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT
 #define LIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT 100
@@ -76,23 +75,39 @@ private:
     if (timeout)
       ensure_monotonicity(*timeout);
 #endif
+    bool first_attempt = true;
     for (;;) {
       // Try to grab the lock if it is unlocked. Mark the contention flag if it
       // is locked.
       if (state != IN_CONTENTION &&
           futex.exchange(IN_CONTENTION, cpp::MemoryOrder::ACQUIRE) == UNLOCKED)
         return true;
-      // Contention persists. Park the thread and wait for further notification.
-      ErrorOr<int> res = futex.wait(IN_CONTENTION, timeout, is_pshared);
-      if (!res.has_value() && res.error() == ETIMEDOUT)
+      // After any non-acquiring wakeup, stop if the deadline has passed or the
+      // clock read failed; the word is already IN_CONTENTION so no wake is
+      // lost.
+      if (!first_attempt && timeout &&
+          internal::check_timeout_status(*timeout) !=
+              internal::TimeoutCheck::Pending)
         return false;
+      first_attempt = false;
+      // Contention persists. Park the thread and wait for further notification.
+      // Split the untimed call so untimed callers avoid instantiating the timed
+      // wait path.
+      ErrorOr<FutexWaitOutcome> res =
+          timeout ? futex.wait_outcome(IN_CONTENTION, timeout, is_pshared)
+                  : futex.wait_untimed_outcome(IN_CONTENTION, is_pshared);
+      if (!res.has_value()) {
+        if (res.error() == ETIMEDOUT)
+          return false;
+        Futex::yield_on_unexpected_error(res.error());
+      }
 
       // Continue to spin after waking up.
       state = spin(spin_count);
     }
   }
 
-  LIBC_INLINE void wake(bool is_pshared) { futex.notify_one(is_pshared); }
+  LIBC_INLINE void wake(bool is_pshared) { futex.wake_one(is_pshared); }
 
 public:
   LIBC_INLINE static void init(RawMutex *mutex) {
