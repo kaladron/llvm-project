@@ -111,6 +111,16 @@ libc_test(
 )
 
 libc_test(
+    name = "to_underlying_test",
+    srcs = ["to_underlying_test.cpp"],
+    deps = [
+        "//libc/hdr:stdint_proxy",
+        "//libc/src/__support/CPP:type_traits",
+        "//libc/src/__support/CPP:utility",
+    ],
+)
+
+libc_test(
     name = "type_traits_test",
     srcs = ["type_traits_test.cpp"],
     deps = [

@@ -20,5 +20,6 @@
 #include "src/__support/CPP/utility/integer_sequence.h"
 #include "src/__support/CPP/utility/move.h"
 #include "src/__support/CPP/utility/swap.h"
+#include "src/__support/CPP/utility/to_underlying.h"
 
 #endif // LLVM_LIBC_SRC___SUPPORT_CPP_UTILITY_H

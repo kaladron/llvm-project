@@ -539,6 +539,66 @@ TEST(LlvmLibcTypeTraitsTest, has_unique_object_representations) {
 
 // TODO type_identity
 
+template <typename T, typename = void>
+struct has_underlying_type : false_type {};
+
+template <typename T>
+struct has_underlying_type<T, void_t<typename underlying_type<T>::type>>
+    : true_type {};
+
+enum UnscopedSignedChar : signed char {};
+enum UnscopedUnsignedInt : unsigned int {};
+enum class ScopedDefault {};
+enum class ScopedBool : bool {};
+enum class ScopedUnsignedChar : unsigned char {};
+enum class ScopedLongLong : long long {};
+enum class OpaqueDefault;
+enum class OpaqueFixedShort : short;
+struct IncompleteType;
+
+template <template <typename> class> struct UnaryTraitCheck : true_type {};
+
+TEST(LlvmLibcTypeTraitsTest, underlying_type) {
+  EXPECT_TRUE((is_integral_v<underlying_type_t<Enum>>));
+  EXPECT_TRUE(
+      (is_same_v<underlying_type<UnscopedSignedChar>::type, signed char>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<UnscopedSignedChar>, signed char>));
+  EXPECT_TRUE(
+      (is_same_v<underlying_type_t<UnscopedUnsignedInt>, unsigned int>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<ScopedDefault>, int>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<ScopedBool>, bool>));
+  EXPECT_TRUE(
+      (is_same_v<underlying_type_t<ScopedUnsignedChar>, unsigned char>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<ScopedLongLong>, long long>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<OpaqueDefault>, int>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<OpaqueFixedShort>, short>));
+  EXPECT_TRUE((UnaryTraitCheck<underlying_type>::value));
+
+  // CV-qualified enum types are still enums and resolve to the unqualified
+  // underlying integer type.
+  EXPECT_TRUE(
+      (is_same_v<underlying_type_t<const ScopedUnsignedChar>, unsigned char>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<volatile ScopedUnsignedChar>,
+                         unsigned char>));
+  EXPECT_TRUE((is_same_v<underlying_type_t<const volatile ScopedUnsignedChar>,
+                         unsigned char>));
+
+  // SFINAE-friendly: non-enum types must not provide a nested type.
+  EXPECT_TRUE((has_underlying_type<Enum>::value));
+  EXPECT_TRUE((has_underlying_type<EnumClass>::value));
+  EXPECT_FALSE((has_underlying_type<int>::value));
+  EXPECT_FALSE((has_underlying_type<void>::value));
+  EXPECT_FALSE((has_underlying_type<Class>::value));
+  EXPECT_FALSE((has_underlying_type<Struct>::value));
+  EXPECT_FALSE((has_underlying_type<Union>::value));
+  EXPECT_FALSE((has_underlying_type<IncompleteType>::value));
+  EXPECT_FALSE((has_underlying_type<void()>::value));
+  EXPECT_FALSE((has_underlying_type<int *>::value));
+  EXPECT_FALSE((has_underlying_type<EnumClass *>::value));
+  EXPECT_FALSE((has_underlying_type<EnumClass &>::value));
+  EXPECT_FALSE((has_underlying_type<const EnumClass &>::value));
+}
+
 // TODO void_t
 
 } // namespace cpp
