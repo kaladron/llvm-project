@@ -227,11 +227,13 @@ add_header_library(
     type_traits/remove_reference.h
     type_traits/true_type.h
     type_traits/type_identity.h
+    type_traits/underlying_type.h
     type_traits/void_t.h
   DEPENDS
     .nullptr_t
     libc.include.llvm-libc-macros.stdfix_macros
     libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
     libc.src.__support.macros.properties.types
     libc.src.__support.macros.properties.compiler
     libc.src.__support.macros.properties.complex_types
@@ -247,8 +249,12 @@ add_header_library(
     utility/integer_sequence.h
     utility/move.h
     utility/swap.h
+    utility/to_underlying.h
   DEPENDS
+    .type_traits
     libc.hdr.types.size_t
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
 )
 
 add_header_library(

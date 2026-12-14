@@ -71,6 +71,7 @@
 #include "src/__support/CPP/type_traits/remove_reference.h"
 #include "src/__support/CPP/type_traits/true_type.h"
 #include "src/__support/CPP/type_traits/type_identity.h"
+#include "src/__support/CPP/type_traits/underlying_type.h"
 #include "src/__support/CPP/type_traits/void_t.h"
 
 #endif // LLVM_LIBC_SRC___SUPPORT_CPP_TYPE_TRAITS_H
