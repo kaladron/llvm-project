@@ -14,7 +14,6 @@
 #include "src/__support/CPP/optional.h"
 #include "src/__support/error_or.h"
 #include "src/__support/time/abs_timeout.h"
-#include "src/__support/time/clock_conversion.h"
 #include "src/__support/time/units.h"
 
 #include <os/os_sync_wait_on_address.h>
