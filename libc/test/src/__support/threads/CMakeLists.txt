@@ -8,9 +8,21 @@ if(TARGET libc.src.__support.threads.${LIBC_TARGET_OS}.futex_utils)
   )
   if(LIBC_TARGET_OS STREQUAL "linux")
     list(APPEND futex_utils_test_deps
+      libc.hdr.signal_macros
       libc.hdr.stdint_proxy
+      libc.hdr.sys_wait_macros
+      libc.hdr.time_macros
+      libc.hdr.types.clockid_t
+      libc.hdr.types.pid_t
       libc.hdr.types.struct_timespec
+      libc.hdr.types.time_t
+      libc.include.sys_syscall
       libc.src.__support.CPP.atomic
+      libc.src.__support.CPP.limits
+      libc.src.__support.CPP.scope
+      libc.src.__support.OSUtil.linux.syscall_wrappers.clock_gettime
+      libc.src.__support.OSUtil.linux.syscall_wrappers.wait4
+      libc.src.__support.OSUtil.osutil
       libc.src.__support.error_or
       libc.src.__support.threads.futex_wait_outcome
       libc.src.__support.time.abs_timeout

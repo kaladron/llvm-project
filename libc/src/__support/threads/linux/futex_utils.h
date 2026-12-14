@@ -16,10 +16,13 @@
 
 #include "hdr/errno_macros.h"
 #include "hdr/stdint_proxy.h"
+#include "hdr/time_macros.h"
+#include "hdr/types/clockid_t.h"
 #include "hdr/types/struct_timespec.h"
 #include "src/__support/CPP/atomic.h"
 #include "src/__support/CPP/limits.h"
 #include "src/__support/CPP/optional.h"
+#include "src/__support/OSUtil/linux/syscall_wrappers/clock_gettime.h"
 #include "src/__support/OSUtil/syscall.h"
 #include "src/__support/error_or.h"
 #include "src/__support/macros/attributes.h"
@@ -30,7 +33,7 @@
 #include "src/__support/threads/sleep.h"
 #include "src/__support/time/abs_timeout.h"
 #include <linux/futex.h>
-#if defined(SYS_futex_time64)
+#if defined(SYS_futex_time64) || defined(SYS_clock_gettime64)
 #include <linux/time_types.h>
 #endif
 
@@ -47,10 +50,160 @@ static_assert(
 // What wait() does when a signal handler interrupts the futex wait.
 enum class FutexSigAction { Restart, Exit };
 
+namespace internal {
+
+// Process-wide latch set once FUTEX_WAIT_BITSET returns EPERM or ENOSYS
+// (e.g., under a restrictive seccomp policy). Subsequent timed waits use
+// 1 s sliced relative FUTEX_WAIT instead: CLOCK_MONOTONIC stays exact, and
+// CLOCK_REALTIME clock steps overshoot by at most 1 s.
+LIBC_INLINE_VAR LIBC_CONSTINIT cpp::Atomic<bool> futex_wait_bitset_rejected{
+    false};
+
+} // namespace internal
+
 struct FutexTestAccess;
 
 class Futex : public cpp::Atomic<FutexWordType> {
   friend struct FutexTestAccess;
+
+  struct FutexDeadline {
+    timespec ts;
+
+    LIBC_INLINE constexpr cpp::optional<timespec>
+    remaining_since(timespec now) const {
+      if (internal::timespec_ge(now, ts))
+        return cpp::nullopt;
+      using SecT = decltype(timespec::tv_sec);
+      using NsecT = decltype(timespec::tv_nsec);
+      constexpr SecT MAX_SEC = cpp::numeric_limits<SecT>::max();
+      constexpr NsecT NS_PER_SEC = 1000000000L;
+      // Guard against signed subtraction overflow if CLOCK_REALTIME is set
+      // before the epoch (now.tv_sec < 0) with a saturated future deadline.
+      if (now.tv_sec < 0 && ts.tv_sec > MAX_SEC + now.tv_sec)
+        return timespec{MAX_SEC, NS_PER_SEC - 1};
+      SecT sec = ts.tv_sec - now.tv_sec;
+      NsecT nsec = ts.tv_nsec - now.tv_nsec;
+      if (nsec < 0) {
+        --sec;
+        nsec += NS_PER_SEC;
+      }
+      return timespec{sec, nsec};
+    }
+  };
+
+  // Uses linux_syscalls::clock_gettime rather than internal::clock_gettime to
+  // avoid a dependency cycle (clock_gettime -> vdso -> linux_auxv -> callonce
+  // -> linux_futex_utils).
+  LIBC_INLINE static ErrorOr<timespec> read_futex_clock(clockid_t clk) {
+#if defined(SYS_clock_gettime64)
+    __kernel_timespec kts{};
+    ErrorOr<int> res = linux_syscalls::clock_gettime(clk, &kts);
+    if (!res.has_value())
+      return cpp::unexpected(res.error());
+    using SecT = decltype(timespec::tv_sec);
+    using NsecT = decltype(timespec::tv_nsec);
+    constexpr NsecT NS_PER_SEC = 1000000000L;
+    if constexpr (sizeof(SecT) < sizeof(kts.tv_sec)) {
+      constexpr auto MAX_SEC =
+          static_cast<decltype(kts.tv_sec)>(cpp::numeric_limits<SecT>::max());
+      constexpr auto MIN_SEC =
+          static_cast<decltype(kts.tv_sec)>(cpp::numeric_limits<SecT>::min());
+      if (kts.tv_sec > MAX_SEC)
+        return timespec{cpp::numeric_limits<SecT>::max(), NS_PER_SEC - 1};
+      if (kts.tv_sec < MIN_SEC)
+        return timespec{cpp::numeric_limits<SecT>::min(), 0};
+    }
+    return timespec{static_cast<SecT>(kts.tv_sec),
+                    static_cast<NsecT>(kts.tv_nsec)};
+#else
+    timespec out{};
+    ErrorOr<int> res = linux_syscalls::clock_gettime(clk, &out);
+    if (!res.has_value())
+      return cpp::unexpected(res.error());
+    return out;
+#endif
+  }
+
+  // Single-shot relative-timeout plain FUTEX_WAIT[_PRIVATE] helper used by
+  // wait_timed_relative_fallback(). Surfaces EINTR and ETIMEDOUT directly to
+  // the caller so the outer deadline loop re-checks the target clock.
+  template <typename SyscallFn>
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_relative_once_with_syscall(FutexWordType expected,
+                                  const timespec &rel_timeout, bool is_shared,
+                                  SyscallFn &&do_syscall) {
+    uint32_t op = is_shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE;
+    const void *timeout_ptr = nullptr;
+#if defined(SYS_futex_time64)
+    __kernel_timespec ts64;
+    if constexpr (sizeof(timespec) == sizeof(__kernel_timespec) &&
+                  sizeof(timespec::tv_sec) ==
+                      sizeof(__kernel_timespec::tv_sec) &&
+                  sizeof(timespec::tv_nsec) ==
+                      sizeof(__kernel_timespec::tv_nsec)) {
+      timeout_ptr = &rel_timeout;
+    } else {
+      ts64.tv_sec = rel_timeout.tv_sec;
+      ts64.tv_nsec = rel_timeout.tv_nsec;
+      timeout_ptr = &ts64;
+    }
+#else
+    timespec ts = rel_timeout;
+    timeout_ptr = &ts;
+#endif
+    int ret = do_syscall(
+        /*syscall_number=*/FUTEX_SYSCALL_ID,
+        /*futex_addr=*/this,
+        /*op=*/op,
+        /*expected=*/expected,
+        /*timeout=*/timeout_ptr,
+        /*ignored=*/nullptr,
+        /*ignored=*/0);
+    static_assert(EAGAIN == EWOULDBLOCK, "Linux expects EAGAIN == EWOULDBLOCK");
+    if (ret == -EAGAIN)
+      return FutexWaitOutcome::ValueChanged;
+    if (ret < 0)
+      return cpp::unexpected(-ret);
+    return FutexWaitOutcome::Woken;
+  }
+
+  template <typename SyscallFn, typename ClockFn>
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_timed_relative_fallback(FutexWordType expected,
+                               internal::AbsTimeout timeout, bool is_shared,
+                               FutexSigAction sig_action,
+                               SyscallFn &&do_syscall, ClockFn &&read_clock) {
+    const clockid_t clk =
+        timeout.is_realtime() ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    const FutexDeadline deadline{timeout.get_timespec()};
+    while (this->load(cpp::MemoryOrder::RELAXED) == expected) {
+      ErrorOr<timespec> now_res = read_clock(clk);
+      if (!now_res.has_value())
+        return cpp::unexpected(now_res.error());
+      cpp::optional<timespec> rem = deadline.remaining_since(*now_res);
+      if (!rem.has_value())
+        return cpp::unexpected(ETIMEDOUT);
+      // Cap each relative FUTEX_WAIT slice at 1 s and re-read |clk| on
+      // ETIMEDOUT so CLOCK_REALTIME forward steps overshoot by at most 1 s and
+      // backward steps do not cause premature ETIMEDOUT.
+      timespec slice = *rem;
+      if (slice.tv_sec >= 1)
+        slice = timespec{1, 0};
+      ErrorOr<FutexWaitOutcome> rel_res = wait_relative_once_with_syscall(
+          expected, slice, is_shared, do_syscall);
+      if (rel_res.has_value())
+        return rel_res;
+      if (rel_res.error() == ETIMEDOUT)
+        continue;
+      if (rel_res.error() == EINTR) {
+        if (sig_action == FutexSigAction::Exit)
+          return cpp::unexpected(EINTR);
+        continue;
+      }
+      return rel_res;
+    }
+    return FutexWaitOutcome::ValueChanged;
+  }
 
   template <typename SyscallFn>
   [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
@@ -83,13 +236,20 @@ class Futex : public cpp::Atomic<FutexWordType> {
     return FutexWaitOutcome::ValueChanged;
   }
 
-  template <typename SyscallFn>
-  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome> wait_outcome_with_syscall(
-      FutexWordType expected, cpp::optional<internal::AbsTimeout> timeout,
-      bool is_shared, FutexSigAction sig_action, SyscallFn &&do_syscall) {
+  template <typename SyscallFn, typename ClockFn>
+  [[nodiscard]] LIBC_INLINE ErrorOr<FutexWaitOutcome>
+  wait_outcome_with_hooks(FutexWordType expected,
+                          cpp::optional<internal::AbsTimeout> timeout,
+                          bool is_shared, FutexSigAction sig_action,
+                          SyscallFn &&do_syscall, ClockFn &&read_clock) {
     if (!timeout.has_value()) {
       return wait_untimed_outcome_with_syscall(expected, is_shared, sig_action,
                                                do_syscall);
+    }
+    if (LIBC_UNLIKELY(internal::futex_wait_bitset_rejected.load(
+            cpp::MemoryOrder::RELAXED))) {
+      return wait_timed_relative_fallback(expected, *timeout, is_shared,
+                                          sig_action, do_syscall, read_clock);
     }
     // Use bitset variants to enforce absolute timeout semantics.
     uint32_t op = is_shared ? FUTEX_WAIT_BITSET : FUTEX_WAIT_BITSET_PRIVATE;
@@ -143,8 +303,16 @@ class Futex : public cpp::Atomic<FutexWordType> {
       if (ret == -EAGAIN)
         return FutexWaitOutcome::ValueChanged;
 
-      if (ret < 0)
+      if (ret < 0) {
+        if (LIBC_UNLIKELY(ret == -EPERM || ret == -ENOSYS)) {
+          internal::futex_wait_bitset_rejected.store(true,
+                                                     cpp::MemoryOrder::RELAXED);
+          return wait_timed_relative_fallback(expected, *timeout, is_shared,
+                                              sig_action, do_syscall,
+                                              read_clock);
+        }
         return cpp::unexpected(-ret);
+      }
       return FutexWaitOutcome::Woken;
     }
     return FutexWaitOutcome::ValueChanged;
@@ -191,9 +359,10 @@ public:
                cpp::optional<Timeout> timeout = cpp::nullopt,
                bool is_shared = false,
                FutexSigAction sig_action = FutexSigAction::Restart) {
-    return wait_outcome_with_syscall(
+    return wait_outcome_with_hooks(
         expected, timeout, is_shared, sig_action,
-        [](long nr, auto... args) { return syscall_impl<int>(nr, args...); });
+        [](long nr, auto... args) { return syscall_impl<int>(nr, args...); },
+        read_futex_clock);
   }
 
   LIBC_INLINE ErrorOr<int>

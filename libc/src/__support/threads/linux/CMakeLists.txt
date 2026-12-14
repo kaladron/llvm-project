@@ -50,11 +50,14 @@ add_header_library(
     .futex_word_type
     libc.hdr.errno_macros
     libc.hdr.stdint_proxy
+    libc.hdr.time_macros
+    libc.hdr.types.clockid_t
     libc.hdr.types.struct_timespec
     libc.include.sys_syscall
     libc.src.__support.CPP.atomic
     libc.src.__support.CPP.limits
     libc.src.__support.CPP.optional
+    libc.src.__support.OSUtil.linux.syscall_wrappers.clock_gettime
     libc.src.__support.OSUtil.osutil
     libc.src.__support.error_or
     libc.src.__support.macros.attributes

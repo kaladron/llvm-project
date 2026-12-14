@@ -7,14 +7,17 @@ add_libc_test(
   DEPENDS
     libc.hdr.errno_macros
     libc.hdr.signal_macros
+    libc.hdr.stdint_proxy
     libc.hdr.sys_mman_macros
     libc.hdr.sys_wait_macros
     libc.hdr.time_macros
     libc.hdr.types.pid_t
     libc.hdr.types.struct_timespec
+    libc.include.sys_syscall
     libc.src.__support.CPP.atomic
     libc.src.__support.CPP.optional
     libc.src.__support.CPP.scope
+    libc.src.__support.OSUtil.linux.syscall_wrappers.nanosleep
     libc.src.__support.OSUtil.linux.syscall_wrappers.wait4
     libc.src.__support.OSUtil.osutil
     libc.src.__support.threads.raw_mutex
