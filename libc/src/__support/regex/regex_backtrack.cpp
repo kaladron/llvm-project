@@ -159,6 +159,11 @@ template <typename T> struct SmallBuf {
 
   void clear() { len = 0; }
   bool empty() const { return len == 0; }
+  void swap(SmallBuf &other) {
+    cpp::swap(data, other.data);
+    cpp::swap(len, other.len);
+    cpp::swap(cap, other.cap);
+  }
   T &operator[](size_t i) {
     LIBC_ASSERT(i < len);
     return data[i];
@@ -457,9 +462,9 @@ LIBC_NOINLINE static void compute_first_bytes(const SubmatchTree &tree,
 
 LIBC_NOINLINE static bool
 compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
-                         BtProg &prog, SmallBuf<CompileTask> &work,
-                         const CompileTask &task, const SubmatchNode &node,
-                         uint16_t rank) {
+                         bool track_events, BtProg &prog,
+                         SmallBuf<CompileTask> &work, const CompileTask &task,
+                         const SubmatchNode &node, uint16_t rank) {
   const uint16_t min_rep = node.rep_min();
   const uint16_t max_rep = node.rep_max();
   const SubmatchNode &body = tree.get(node.a);
@@ -475,10 +480,12 @@ compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
   if (!prog.repeats.push(meta, MAX_BT_REPEATS))
     return false;
 
-  // Wrap the whole Repeat with paired Open/Close tags so whole-repetition
-  // span maximizes before inner/following subexpressions (e.g. (a|aa)+\1).
-  uint32_t rep_exit = INVALID_PC;
-  if (!emit_tag_event(prog, rank, BtEventKind::Close, task.next_pc, rep_exit))
+  // Wrap the whole Repeat with paired Open/Close tags when subgroup
+  // disambiguation is active so whole-repetition span maximizes before
+  // inner/following subexpressions (e.g. (a|aa)+\1).
+  uint32_t rep_exit = task.next_pc;
+  if (track_events &&
+      !emit_tag_event(prog, rank, BtEventKind::Close, task.next_pc, rep_exit))
     return false;
 
   BtInst loop_inst{};
@@ -489,8 +496,9 @@ compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
   if (!prog.add_inst(loop_inst, loop_pc))
     return false;
 
-  uint32_t outer_open_pc = INVALID_PC;
-  if (!emit_tag_event(prog, rank, BtEventKind::Open, loop_pc, outer_open_pc))
+  uint32_t outer_open_pc = loop_pc;
+  if (track_events &&
+      !emit_tag_event(prog, rank, BtEventKind::Open, loop_pc, outer_open_pc))
     return false;
 
   BtInst enter_inst{};
@@ -508,7 +516,8 @@ compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
   // Positive fixed-length bodies (e.g., '.', '[a-z]', 'ab') have a unique
   // iteration partition once the outer Repeat span is fixed.
   const bool need_body_tags =
-      body.kind != SubmatchKind::Group && body.kind != SubmatchKind::Repeat &&
+      track_events && body.kind != SubmatchKind::Group &&
+      body.kind != SubmatchKind::Repeat &&
       body.kind != SubmatchKind::EmptyStr &&
       (body.fixed_len == VARIABLE_LEN || body.fixed_len == 0);
   uint32_t body_next = loop_pc;
@@ -532,9 +541,12 @@ compile_backtrack_repeat(const SubmatchTree &tree, const uint16_t *ranks,
 }
 
 LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
-                                                 BtProg &prog) {
+                                                 BtProg &prog,
+                                                 bool track_events) {
+  if (tree.size() == 0 || tree.size() >= INVALID_RANK)
+    return false;
   cpp::unique_ptr<uint16_t[]> ranks;
-  if (!assign_preorder_ranks(tree, ranks))
+  if (track_events && !assign_preorder_ranks(tree, ranks))
     return false;
   prog.bol_anchor_kind = leading_bol_anchor(tree);
   compute_first_bytes(tree, prog.first_bytes, prog.can_start_empty);
@@ -553,7 +565,8 @@ LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
   while (!work.empty()) {
     CompileTask task = work.pop();
     const SubmatchNode &node = tree.get(task.node_id);
-    const uint16_t rank = ranks[task.node_id];
+    const uint16_t rank =
+        track_events ? ranks[task.node_id] : static_cast<uint16_t>(0);
     switch (node.kind) {
     case SubmatchKind::EmptySet: {
       BtInst inst{};
@@ -616,9 +629,9 @@ LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
     }
     case SubmatchKind::Concat: {
       const SubmatchNode &l = tree.get(node.a);
-      const bool need_left_tags = l.kind != SubmatchKind::Group &&
-                                  l.kind != SubmatchKind::Repeat &&
-                                  l.kind != SubmatchKind::EmptyStr;
+      const bool need_left_tags =
+          track_events && l.kind != SubmatchKind::Group &&
+          l.kind != SubmatchKind::Repeat && l.kind != SubmatchKind::EmptyStr;
       uint32_t right_entry = INVALID_PC;
       if (need_left_tags) {
         if (!emit_tag_event(prog, ranks[node.a], BtEventKind::Close, INVALID_PC,
@@ -661,7 +674,7 @@ LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
       const SubmatchNode &r = tree.get(node.b);
       PatchTarget left_patch{sp_pc, false};
       PatchTarget right_patch{sp_pc, true};
-      {
+      if (track_events) {
         uint32_t ev_l = INVALID_PC;
         uint32_t ev_r = INVALID_PC;
         if (!emit_tag_event(prog, rank, BtEventKind::AltLeft, INVALID_PC,
@@ -724,8 +737,8 @@ LIBC_NOINLINE static bool compile_backtrack_prog(const SubmatchTree &tree,
       break;
     }
     case SubmatchKind::Repeat:
-      if (!compile_backtrack_repeat(tree, ranks.get(), prog, work, task, node,
-                                    rank))
+      if (!compile_backtrack_repeat(tree, ranks.get(), track_events, prog, work,
+                                    task, node, rank))
         return false;
       break;
     }
@@ -805,32 +818,21 @@ static void sort_events(SmallBuf<BtEvent> &v) {
   }
 }
 
-// Compares two complete match event traces (cand vs best) at identical start
-// and end offsets using POSIX / Okui-Suzuki pre-order AST rank priority.
-// Returns < 0 if cand has strictly higher POSIX priority than best.
-static int compare_event_traces(const SmallBuf<BtEvent> &cand,
-                                const SmallBuf<BtEvent> &best,
-                                SmallBuf<BtEvent> &s1, SmallBuf<BtEvent> &s2,
-                                bool &oom) {
-  s1.clear();
-  s2.clear();
-  if (!s1.reserve(cand.len, MAX_EVENTS) || !s2.reserve(best.len, MAX_EVENTS)) {
-    oom = true;
-    return 0;
-  }
-  for (size_t i = 0; i < cand.len; ++i) {
-    BtEvent ev = cand[i];
-    ev.seq = static_cast<uint32_t>(i);
-    s1.push(ev, MAX_EVENTS);
-  }
-  for (size_t i = 0; i < best.len; ++i) {
-    BtEvent ev = best[i];
-    ev.seq = static_cast<uint32_t>(i);
-    s2.push(ev, MAX_EVENTS);
-  }
-  sort_events(s1);
-  sort_events(s2);
+// Estimates O(n log n) heapsort work in step-budget units so repeated event
+// trace comparisons stay bounded by step_limit.
+static constexpr size_t event_sort_steps(size_t n) {
+  if (n < 2)
+    return 1;
+  const uint32_t lg =
+      32u - static_cast<uint32_t>(cpp::countl_zero(static_cast<uint32_t>(n)));
+  return n * static_cast<size_t>(lg);
+}
 
+// Compares two already-sorted match event traces (s1 = cand vs s2 = best) at
+// identical start and end offsets using POSIX / Okui-Suzuki pre-order AST rank
+// priority.  Returns < 0 if cand has strictly higher POSIX priority than best.
+static int compare_sorted_event_traces(const SmallBuf<BtEvent> &s1,
+                                       const SmallBuf<BtEvent> &s2) {
   size_t i1 = 0;
   size_t i2 = 0;
   while (i1 < s1.len || i2 < s2.len) {
@@ -942,11 +944,13 @@ struct BacktrackState {
   SmallBuf<BtEvent> curr_events;
   SmallBuf<BtEvent> best_events;
   SmallBuf<BtEvent> cmp_s1;
-  SmallBuf<BtEvent> cmp_s2;
   size_t num_groups = 0;
   size_t steps = 0;
   size_t step_limit = LIBC_CONF_REGEX_BACKTRACK_LIMIT;
   uint32_t match_epoch = 0;
+  bool want_match_only = false;
+  bool track_events = false;
+  bool best_events_sorted = false;
   bool has_best = false;
   uint32_t best_end = 0;
 
@@ -954,8 +958,11 @@ struct BacktrackState {
   BacktrackState(BacktrackState &&) = delete;
   BacktrackState &operator=(BacktrackState &&) = delete;
 
-  bool init(const SubmatchTree &tree, size_t input_len) {
-    if (!compile_backtrack_prog(tree, prog))
+  bool init(const SubmatchTree &tree, size_t input_len, bool match_only,
+            bool with_events) {
+    want_match_only = match_only;
+    track_events = with_events;
+    if (!compile_backtrack_prog(tree, prog, track_events))
       return false;
     const size_t base_limit =
         static_cast<size_t>(LIBC_CONF_REGEX_BACKTRACK_LIMIT);
@@ -971,7 +978,7 @@ struct BacktrackState {
         return false;
       caps = c.take_unique();
     }
-    {
+    if (track_events) {
       auto bc = make_unique<CaptureSpan[]>(num_groups + 1);
       if (!bc)
         return false;
@@ -1008,24 +1015,30 @@ struct BacktrackState {
 
   void reset_for_start() {
     frame_len = 0;
+    best_events_sorted = false;
     has_best = false;
     best_end = 0;
     curr_events.clear();
     best_events.clear();
     for (size_t g = 0; g <= num_groups; ++g) {
       caps[g] = {UNSET_POS, UNSET_POS};
-      best_caps[g] = {UNSET_POS, UNSET_POS};
+      if (best_caps)
+        best_caps[g] = {UNSET_POS, UNSET_POS};
     }
     for (size_t r = 0; r < prog.repeats.len; ++r)
       rep_states[r] = RepState{};
   }
 
-  bool consume_step() {
-    if (steps >= step_limit)
+  bool consume_steps(size_t n) {
+    if (n > step_limit - steps) {
+      steps = step_limit;
       return false;
-    ++steps;
+    }
+    steps += n;
     return true;
   }
+
+  bool consume_step() { return consume_steps(1); }
 
   bool push_frame(const BacktrackFrame &frame) {
     if (frame_len >= MAX_FRAMES)
@@ -1101,23 +1114,57 @@ struct BacktrackState {
   bool record_match(uint32_t end_pos) {
     if (match_epoch < UINT32_MAX)
       ++match_epoch;
-    bool take = !has_best || end_pos > best_end;
-    if (!take && end_pos == best_end) {
-      bool oom = false;
-      const int cmp =
-          compare_event_traces(curr_events, best_events, cmp_s1, cmp_s2, oom);
-      if (oom)
-        return false;
-      take = cmp < 0;
+    if (!track_events) {
+      if (!has_best || end_pos > best_end) {
+        has_best = true;
+        best_end = end_pos;
+      }
+      return true;
     }
-    if (take) {
+    if (!has_best || end_pos > best_end) {
+      if (!consume_steps(curr_events.len >> 2))
+        return false;
       if (!best_events.reserve(curr_events.len, MAX_EVENTS))
         return false;
       best_events.len = curr_events.len;
-      for (size_t i = 0; i < curr_events.len; ++i)
-        best_events[i] = curr_events[i];
+      for (size_t i = 0; i < curr_events.len; ++i) {
+        BtEvent ev = curr_events[i];
+        ev.seq = static_cast<uint32_t>(i);
+        best_events[i] = ev;
+      }
+      best_events_sorted = false;
       has_best = true;
       best_end = end_pos;
+      for (size_t g = 1; g <= num_groups; ++g)
+        best_caps[g] = caps[g];
+      return true;
+    }
+    if (end_pos < best_end)
+      return true;
+
+    if (!best_events_sorted) {
+      if (!consume_steps(event_sort_steps(best_events.len)))
+        return false;
+      sort_events(best_events);
+      best_events_sorted = true;
+    }
+    const size_t tie_steps = event_sort_steps(curr_events.len) +
+                             ((curr_events.len + best_events.len) >> 1);
+    if (!consume_steps(tie_steps))
+      return false;
+    cmp_s1.clear();
+    if (!cmp_s1.reserve(curr_events.len, MAX_EVENTS))
+      return false;
+    cmp_s1.len = curr_events.len;
+    for (size_t i = 0; i < curr_events.len; ++i) {
+      BtEvent ev = curr_events[i];
+      ev.seq = static_cast<uint32_t>(i);
+      cmp_s1[i] = ev;
+    }
+    sort_events(cmp_s1);
+    if (compare_sorted_event_traces(cmp_s1, best_events) < 0) {
+      best_events.swap(cmp_s1);
+      best_events_sorted = true;
       for (size_t g = 1; g <= num_groups; ++g)
         best_caps[g] = caps[g];
     }
@@ -1144,11 +1191,13 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
   if (input.size() >= static_cast<size_t>(cpp::numeric_limits<int32_t>::max()))
     return MatchResult::OutOfMemory;
 
+  const bool want_match_only = pmatch.empty();
+  const bool want_subgroups = pmatch.size() > 1 && tree.num_groups() > 0;
   auto state_ptr = make_unique<BacktrackState>();
   if (!state_ptr)
     return MatchResult::OutOfMemory;
   BacktrackState &st = *state_ptr;
-  if (!st.init(tree, input.size()))
+  if (!st.init(tree, input.size(), want_match_only, want_subgroups))
     return MatchResult::OutOfMemory;
 
   const bool icase = (cflags & REG_ICASE) != 0;
@@ -1210,8 +1259,12 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
       case BtOp::Dead:
         break;
       case BtOp::Match:
+        if (st.want_match_only)
+          return MatchResult::Match;
         if (!st.record_match(pos))
           return MatchResult::OutOfMemory;
+        if (!st.track_events && st.best_end == input_len)
+          st.frame_len = 0;
         break;
       case BtOp::Literal:
         if (pos < input_len) {
@@ -1250,14 +1303,25 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
         if (len > input_len - pos)
           break;
         bool ok = true;
-        for (uint32_t i = 0; i < len; ++i) {
-          const uint8_t a =
-              static_cast<uint8_t>(input[static_cast<uint32_t>(cap.so) + i]);
-          const uint8_t b = static_cast<uint8_t>(input[pos + i]);
-          if (!bytes_match(a, b, icase)) {
-            ok = false;
-            break;
+        uint32_t i = 0;
+        while (i < len) {
+          const uint32_t chunk = cpp::min(len - i, 64u);
+          uint32_t compared = chunk;
+          for (uint32_t j = 0; j < chunk; ++j) {
+            const uint8_t a = static_cast<uint8_t>(
+                input[static_cast<uint32_t>(cap.so) + i + j]);
+            const uint8_t b = static_cast<uint8_t>(input[pos + i + j]);
+            if (!bytes_match(a, b, icase)) {
+              ok = false;
+              compared = j + 1;
+              break;
+            }
           }
+          i += compared;
+          if (!st.consume_steps(compared >> 4))
+            return MatchResult::OutOfMemory;
+          if (!ok)
+            break;
         }
         if (ok) {
           if (!st.push_exec(inst.out1, pos + len))
@@ -1284,7 +1348,8 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
         const uint16_t gid = static_cast<uint16_t>(inst.val & 0xFFFFu);
         const uint16_t g_last =
             static_cast<uint16_t>((inst.val >> 16) & 0xFFFFu);
-        if (!st.push_event(pos, inst.rank, BtEventKind::Open))
+        if (st.track_events &&
+            !st.push_event(pos, inst.rank, BtEventKind::Open))
           return MatchResult::OutOfMemory;
         if (gid > 0 && gid <= st.num_groups) {
           if (!st.push_restore_cap(gid, st.caps[gid]))
@@ -1307,7 +1372,8 @@ MatchResult match_backtrack(const SubmatchTree &tree, cpp::string_view input,
       }
       case BtOp::GroupClose: {
         const uint16_t gid = static_cast<uint16_t>(inst.val);
-        if (!st.push_event(pos, inst.rank, BtEventKind::Close))
+        if (st.track_events &&
+            !st.push_event(pos, inst.rank, BtEventKind::Close))
           return MatchResult::OutOfMemory;
         if (gid > 0 && gid <= st.num_groups) {
           if (!st.push_restore_cap(gid, st.caps[gid]))

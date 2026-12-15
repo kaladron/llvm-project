@@ -11,16 +11,15 @@
 ///
 //===----------------------------------------------------------------------===//
 
-#include "src/regex/regcomp.h"
-#include "src/regex/regexec.h"
-#include "src/regex/regfree.h"
-#include "test/UnitTest/Test.h"
-
 #include "hdr/regex_macros.h"
 #include "hdr/types/regex_t.h"
 #include "hdr/types/regmatch_t.h"
 #include "hdr/types/regoff_t.h"
 #include "src/__support/CPP/scope.h"
+#include "src/regex/regcomp.h"
+#include "src/regex/regexec.h"
+#include "src/regex/regfree.h"
+#include "test/UnitTest/Test.h"
 
 using LIBC_NAMESPACE::cpp::scope_exit;
 
@@ -366,5 +365,61 @@ TEST(LlvmLibcRegexBackrefTest, LongLineFrameCapAndLongPrefixSkip) {
     EXPECT_EQ(pm[0].rm_eo, regoff_t(50002));
     EXPECT_EQ(pm[1].rm_so, regoff_t(50000));
     EXPECT_EQ(pm[1].rm_eo, regoff_t(50001));
+  }
+}
+
+TEST(LlvmLibcRegexBackrefTest, BackrefRepeatExpansionLimits) {
+  auto expect_compile_err = [](const char *pat, int cflags, int expected_err) {
+    regex_t preg{};
+    EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, cflags), expected_err)
+        << "pattern " << pat << "\n";
+    LIBC_NAMESPACE::regfree(&preg);
+  };
+
+  // Nested bounded quantifiers over backreferences must enforce
+  // MAX_REPEAT_EXPANSION (32,768) uniformly in ERE, BRE, and REG_NOSUB.
+  expect_compile_err(R"(()((\1){255}){200})", REG_EXTENDED, REG_ESPACE);
+  expect_compile_err(R"(()((\1){200}){200})", REG_EXTENDED | REG_NOSUB,
+                     REG_ESPACE);
+  expect_compile_err(R"(\(\)\(\(\1\)\{255\}\)\{200\})", 0, REG_ESPACE);
+  expect_compile_err(R"(\(\)\(\(\1\)\{200\}\)\{200\})", REG_NOSUB, REG_ESPACE);
+  expect_compile_err(R"(()((\1){182}){181})", REG_EXTENDED, REG_ESPACE);
+  expect_compile_err(R"(()(((\1){1,255})*){200})", REG_EXTENDED, REG_ESPACE);
+  expect_compile_err(R"(()(((\1){255})+){200})", REG_EXTENDED, REG_ESPACE);
+  expect_compile_err(R"(()(((\1){255})?){200})", REG_EXTENDED, REG_ESPACE);
+
+  // Exact MAX_REPEAT_EXPANSION boundary (181 * 181 = 32,761 <= 32,768)
+  // compiles cleanly (kept compile-only here so the hermetic 1 MiB non-freeing
+  // bump heap preserves headroom for subsequent test cases; full-scale regexec
+  // coverage lives in hosted regexec_fuzz_test), while smaller nested repeats,
+  // (R{m,n})*, and {0} elimination compile and match.
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(&preg, R"(()((\1){181}){181})", REG_EXTENDED),
+        0);
+    LIBC_NAMESPACE::regfree(&preg);
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(
+        LIBC_NAMESPACE::regcomp(&preg, R"(()((\1){10}){10})", REG_EXTENDED), 0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, 0), 0);
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(()((\1){255})*)", REG_EXTENDED),
+              0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "", 0, nullptr, 0), 0);
+  }
+  {
+    regex_t preg{};
+    ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(a(.*)(((\1){0}){255}){255}c)",
+                                      REG_EXTENDED),
+              0);
+    scope_exit free_guard([&preg] { LIBC_NAMESPACE::regfree(&preg); });
+    EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "aXYZc", 0, nullptr, 0), 0);
   }
 }

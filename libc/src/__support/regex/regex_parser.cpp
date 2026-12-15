@@ -91,6 +91,7 @@ constexpr ErrorOr<BracketElem> parse_coll_elem(cpp::string_view &rem,
 struct ParsedNode {
   ExprId expr = INVALID_EXPR_ID;
   SubmatchId sub = INVALID_SUBMATCH_ID;
+  uint16_t backref_rep_exp = 0;
 };
 
 ErrorOr<ParsedNode> wrap_leaf(ErrorOr<ExprId> expr_res, const ExprPool &pool,
@@ -439,6 +440,17 @@ constexpr cpp::optional<uint16_t> consume_bound(cpp::string_view &spec) {
   return static_cast<uint16_t>(val);
 }
 
+// Multiplies a backreference subexpression's structural repeat expansion factor
+// by an enclosing repeat bound, saturating at MAX_REPEAT_EXPANSION + 1.
+constexpr uint16_t scale_backref_exp(uint16_t base, uint16_t factor) {
+  if (base == 0 || factor <= 1)
+    return base;
+  const uint32_t prod =
+      static_cast<uint32_t>(base) * static_cast<uint32_t>(factor);
+  return static_cast<uint16_t>(
+      cpp::min<uint32_t>(prod, MAX_REPEAT_EXPANSION + 1));
+}
+
 // Parses a trailing '{m}', '{m,}', or '{m,n}' (ERE) or '\{m\}', '\{m,\}', or
 // '\{m,n\}' (BRE) interval quantifier.
 ErrorOr<ParsedNode> parse_repeat_bounds(cpp::string_view &rem, bool is_ere,
@@ -490,9 +502,10 @@ ErrorOr<ParsedNode> parse_repeat_bounds(cpp::string_view &rem, bool is_ere,
     return Error(REG_BADBR);
   }
 
-  uint16_t bound = (max_val == REPEAT_INF) ? min_val : max_val;
-  if (static_cast<uint32_t>(bound) * pool.get(atom.expr).rep_expansion >
-      MAX_REPEAT_EXPANSION)
+  const uint16_t bound = (max_val == REPEAT_INF) ? min_val : max_val;
+  const uint16_t atom_exp =
+      cpp::max(pool.get(atom.expr).rep_expansion, atom.backref_rep_exp);
+  if (static_cast<uint32_t>(bound) * atom_exp > MAX_REPEAT_EXPANSION)
     return Error(REG_ESPACE);
   ErrorOr<ExprId> expr_res = INVALID_EXPR_ID;
   if (min_val == 1 && max_val == REPEAT_INF) {
@@ -512,7 +525,10 @@ ErrorOr<ParsedNode> parse_repeat_bounds(cpp::string_view &rem, bool is_ere,
       return Error(sr.error());
     sub_id = *sr;
   }
-  return ParsedNode{*expr_res, sub_id};
+  const uint16_t next_backref_exp =
+      (max_val == 0) ? static_cast<uint16_t>(0)
+                     : scale_backref_exp(atom.backref_rep_exp, bound);
+  return ParsedNode{*expr_res, sub_id, next_backref_exp};
 }
 
 constexpr bool at_alt_sep(cpp::string_view rem, bool is_ere) {
@@ -549,7 +565,7 @@ ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
         return Error(sr.error());
       sid = *sr;
     }
-    return ParsedNode{*er, sid};
+    return ParsedNode{*er, sid, atom.backref_rep_exp};
   }
   // Push r and Star(r) separately rather than Repeat(r, 1, REPEAT_INF) so
   // right-to-left folding links r and r* directly into the enclosing Concat
@@ -569,7 +585,7 @@ ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
         return Error(sr.error());
       sid = *sr;
     }
-    return ParsedNode{*star, sid};
+    return ParsedNode{*star, sid, atom.backref_rep_exp};
   }
   if (is_ere ? rem.starts_with('?') : rem.starts_with(R"(\?)")) {
     rem.remove_prefix(is_ere ? 1 : 2);
@@ -583,7 +599,7 @@ ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
         return Error(sr.error());
       sid = *sr;
     }
-    return ParsedNode{*er, sid};
+    return ParsedNode{*er, sid, atom.backref_rep_exp};
   }
   if (is_ere ? (rem.size() >= 2 && rem[0] == '{' && internal::isdigit(rem[1]))
              : rem.starts_with(R"(\{)"))
@@ -602,6 +618,8 @@ template <size_t InlineCap> struct ParsedNodeStack {
   size_t cap = InlineCap;
   cpp::unique_ptr<SubmatchId[]> sub_atoms;
   size_t sub_cap = 0;
+  cpp::unique_ptr<uint16_t[]> backref_exps;
+  size_t backref_exp_cap = 0;
   size_t count = 0;
   bool track_sub = false;
 
@@ -643,6 +661,28 @@ template <size_t InlineCap> struct ParsedNodeStack {
       sub_atoms = new_subs.take_unique();
       sub_cap = new_cap;
     }
+    if (node.backref_rep_exp > 0 || backref_exps) {
+      if (count >= backref_exp_cap) {
+        size_t new_cap = backref_exp_cap == 0 ? 16 : backref_exp_cap;
+        while (new_cap <= count) {
+          if (mul_overflow(new_cap, size_t(2), new_cap) ||
+              new_cap > ExprPool::MAX_NODE_LIMIT) {
+            new_cap = ExprPool::MAX_NODE_LIMIT;
+            break;
+          }
+        }
+        auto new_exps = make_unique<uint16_t[]>(new_cap);
+        if (!new_exps)
+          return false;
+        if (backref_exps) {
+          for (size_t i = 0; i < count; ++i)
+            new_exps[i] = backref_exps[i];
+        }
+        backref_exps = new_exps.take_unique();
+        backref_exp_cap = new_cap;
+      }
+      backref_exps[count] = node.backref_rep_exp;
+    }
     data[count] = node.expr;
     if (track_sub)
       sub_atoms[count] = node.sub;
@@ -658,8 +698,9 @@ template <size_t InlineCap> struct ParsedNodeStack {
   ParsedNode pop() {
     LIBC_ASSERT(count > 0);
     --count;
-    return ParsedNode{data[count],
-                      track_sub ? sub_atoms[count] : INVALID_SUBMATCH_ID};
+    return ParsedNode{
+        data[count], track_sub ? sub_atoms[count] : INVALID_SUBMATCH_ID,
+        backref_exps ? backref_exps[count] : static_cast<uint16_t>(0)};
   }
 };
 
@@ -752,12 +793,15 @@ ErrorOr<ParsedNode> fold_branch(ParsedNodeStack<InlineCap> &atom_stack,
   ErrorOr<ExprId> acc = pool.empty_str();
   if (!acc.has_value())
     return Error(acc.error());
+  uint16_t backref_exp = 0;
   for (; atom_count > 0; --atom_count) {
-    acc = pool.make_concat(atom_stack.pop().expr, *acc);
+    const ParsedNode item = atom_stack.pop();
+    backref_exp = cpp::max(backref_exp, item.backref_rep_exp);
+    acc = pool.make_concat(item.expr, *acc);
     if (!acc.has_value())
       return Error(acc.error());
   }
-  return ParsedNode{*acc, sub_acc};
+  return ParsedNode{*acc, sub_acc, backref_exp};
 }
 
 // Folds alternation branches [alt_base, alt_stack.count) plus last_branch into
@@ -770,8 +814,10 @@ ErrorOr<ParsedNode> fold_alt(ParsedNodeStack<InlineCap> &alt_stack,
     return last_branch;
   ErrorOr<ExprId> acc = last_branch.expr;
   SubmatchId sub_acc = last_branch.sub;
+  uint16_t backref_exp = last_branch.backref_rep_exp;
   while (alt_stack.count > alt_base) {
     ParsedNode item = alt_stack.pop();
+    backref_exp = cpp::max(backref_exp, item.backref_rep_exp);
     acc = pool.make_alt(item.expr, *acc);
     if (!acc.has_value())
       return Error(acc.error());
@@ -782,7 +828,7 @@ ErrorOr<ParsedNode> fold_alt(ParsedNodeStack<InlineCap> &alt_stack,
       sub_acc = *merged;
     }
   }
-  return ParsedNode{*acc, sub_acc};
+  return ParsedNode{*acc, sub_acc, backref_exp};
 }
 
 // Parses one non-group atom (ERE or BRE) from the front of rem.
@@ -833,7 +879,7 @@ parse_leaf_atom(cpp::string_view &rem, int cflags, bool is_ere, bool utf8_mode,
           return Error(br.error());
         sid = *br;
       }
-      return ParsedNode{*superset, sid};
+      return ParsedNode{*superset, sid, static_cast<uint16_t>(1)};
     }
     case 'd':
     case 's':
