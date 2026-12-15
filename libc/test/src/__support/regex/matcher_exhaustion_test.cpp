@@ -81,6 +81,7 @@ TEST(LlvmLibcRegexMatcherExhaustionTest, ReverseExprReturnsEspaceOnFullPool) {
       {"Anchor inside an Alt", b.alt(bol, b.lit('c'))},
   };
   fill_pool(b);
+  ASSERT_EQ(b.raw().size(), ExprPool::MAX_NODE_LIMIT);
 
   for (const Case &c : cases) {
     ErrorOr<ExprId> rev = reverse_expr(c.root, b.raw());
@@ -130,6 +131,7 @@ TEST(LlvmLibcRegexMatcherExhaustionTest,
   // scans need nothing new, so let match() intern their one state now.
   EXPECT_EQ(match(b.raw(), cases[3].fwd, cases[3].input), MatchResult::Match);
   fill_pool(b);
+  ASSERT_EQ(b.raw().size(), ExprPool::MAX_NODE_LIMIT);
 
   for (const Case &c : cases) {
     EXPECT_EQ(match_span(b.raw(), c.fwd, c.rev, c.input, span),
@@ -158,6 +160,13 @@ TEST(LlvmLibcRegexMatcherExhaustionTest,
   EXPECT_EXITS(
       [] {
         ExprBuilder b;
+        // Seed 257 nodes first so each memo table is ~1 KiB and exhausts the
+        // remaining bump buffer in a few hundred calls rather than tens of
+        // thousands.
+        const ExprId z = b.lit('z');
+        ExprId pad = z;
+        for (size_t i = 0; i < 256; ++i)
+          pad = b.cat(z, pad);
         const ExprId ab = b.cat(b.lit('a'), b.lit('b'));
         // With the reversal interned, the memo table is the only thing a call
         // allocates.

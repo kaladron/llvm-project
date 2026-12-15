@@ -36,10 +36,12 @@ namespace regex {
 ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
                            uint8_t ctx_before = ANCHOR_NONE);
 
-/// Returns an expression that matches the reverse of every string id matches,
-/// with ANCHOR_BOL and ANCHOR_EOL swapped.  The new nodes are interned in
-/// pool.
-ErrorOr<ExprId> reverse_expr(ExprId id, ExprPool &pool);
+/// Returns an expression that matches the reverse of every string that root
+/// matches, with ANCHOR_BOL and ANCHOR_EOL swapped.  The new nodes are interned
+/// in pool.  Returns REG_BADPAT if root is not a valid expression in pool, or
+/// REG_ESPACE if pool or heap allocation fails; nodes interned before a failure
+/// remain in pool and count against ExprPool::MAX_NODE_LIMIT.
+ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool);
 
 /// Outcome of the fast derivative matcher (run under RegexInternal::lock).
 /// FallbackNFA indicates that runtime derivative states exceeded the
