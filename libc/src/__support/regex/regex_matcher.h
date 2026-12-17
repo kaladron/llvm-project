@@ -40,7 +40,8 @@ ErrorOr<ExprId> derivative(ExprId id, uint8_t c, ExprPool &pool,
 /// matches, with ANCHOR_BOL and ANCHOR_EOL swapped.  The new nodes are interned
 /// in pool.  Returns REG_BADPAT if root is not a valid expression in pool, or
 /// REG_ESPACE if pool or heap allocation fails; nodes interned before a failure
-/// remain in pool and count against ExprPool::MAX_NODE_LIMIT.
+/// remain in pool and count against the pool's node limit
+/// (ExprPool::max_nodes()).
 ErrorOr<ExprId> reverse_expr(ExprId root, ExprPool &pool);
 
 /// Outcome of the fast derivative matcher (run under RegexInternal::lock).
