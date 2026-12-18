@@ -260,14 +260,26 @@ TEST(LlvmLibcRegexMatcherTest, ParseEreEscapesAndErrors) {
   EXPECT_EQ(trailing_escape.error(), REG_EESCAPE);
 
   const string_view bad_rpt_patterns[] = {
-      "*",     "+",     "?",     "{1}",     "{1",    "^*",    "^+",
-      "^?",    "^{1}",  "$*",    "${1}",    "a**",   "a*+",   "a*?",
-      "a*{1}", "a+{1}", "a?{1}", "a{2}{2}", "a{2}*", "a{2}+", "a{2}?"};
+      "*", "+", "?", "{1}", "{1", "^*", "^+", "^?", "^{1}", "$*", "${1}"};
   for (string_view bad_rpt : bad_rpt_patterns) {
     ErrorOr<ExprId> err = parse_ere(bad_rpt, REG_EXTENDED, pool);
     ASSERT_FALSE(err.has_value());
     EXPECT_EQ(err.error(), REG_BADRPT);
   }
+
+  // Stacked ERE quantifiers are accepted greedily (matching glibc).
+  const string_view stacked_patterns[] = {"a**",   "a*+",   "a*?",     "a*{1}",
+                                          "a+{1}", "a?{1}", "a{2}{2}", "a{2}*",
+                                          "a{2}+", "a{2}?"};
+  for (string_view pat : stacked_patterns) {
+    ErrorOr<ExprId> ok = parse_ere(pat, REG_EXTENDED, pool);
+    ASSERT_TRUE(ok.has_value());
+  }
+  ErrorOr<ExprId> rep22 = parse_ere("^a{2}{2}$", REG_EXTENDED, pool);
+  ASSERT_TRUE(rep22.has_value());
+  EXPECT_EQ(match(pool, *rep22, "aaaa"), MatchResult::Match);
+  EXPECT_EQ(match(pool, *rep22, "aaa"), MatchResult::NoMatch);
+  EXPECT_EQ(match(pool, *rep22, "aaaaa"), MatchResult::NoMatch);
 
   const string_view ebrace_patterns[] = {"a{1", "a{1a", "a{1,2", "a{1,x"};
   for (string_view pat : ebrace_patterns) {

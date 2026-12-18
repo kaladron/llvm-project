@@ -158,7 +158,7 @@ TEST(LlvmLibcRegexTest, KleeneStarAndBadRpt) {
   EXPECT_EQ(LIBC_NAMESPACE::regexec(&preg, "abXc", 0, nullptr, 0), REG_NOMATCH);
   LIBC_NAMESPACE::regfree(&preg);
 
-  const char *const bad_rpt[] = {"*", "+", "?", "{1}", "^*", "$*", "a**"};
+  const char *const bad_rpt[] = {"*", "+", "?", "{1}", "^*", "$*"};
   for (const char *pat : bad_rpt) {
     EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), REG_BADRPT);
     LIBC_NAMESPACE::regfree(&preg);
@@ -581,9 +581,21 @@ TEST(LlvmLibcRegexTest, PlusAndQuestionQuantifiers) {
   check("((a{1,10}){1,10}){1,10}", "a", "aaaa", "b", "");
   check("^{abc|a{b|a{,2}$", "{abc", "a{,2}", "abc", "aa");
 
+  // Stacked ERE quantifiers are accepted greedily (matching glibc
+  // RE_SYNTAX_POSIX_EXTENDED).
+  check("^a**$", "", "aaa", "b", "ab");
+  check("^a++$", "a", "aaa", "", "b");
+  check("^a??$", "", "a", "aa", "b");
+  check("^a*+$", "", "aaa", "b", "ab");
+  check("^a+?$", "", "aaa", "b", "ab");
+  check("^a?*$", "", "aaa", "b", "ab");
+  check("^a{2}{2}$", "aaaa", "aaaa", "aaa", "aaaaa");
+  check("^a{2,3}?$", "", "aa", "a", "aaaa");
+  check("^a+{2,3}$", "aa", "aaaa", "", "a");
+  check("^a*{0}$", "", "", "a", "aa");
+
   // Invalid repetition errors (REG_BADRPT).
-  const char *const bad_rpt[] = {"^+",  "$+",  "^?",  "$?",   "a++", "a??",
-                                 "a*+", "a+?", "a?*", "(+a)", "(?a)"};
+  const char *const bad_rpt[] = {"^+", "$+", "^?", "$?", "(+a)", "(?a)"};
   for (const char *pat : bad_rpt) {
     regex_t preg{};
     EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), REG_BADRPT);
@@ -594,7 +606,7 @@ TEST(LlvmLibcRegexTest, PlusAndQuestionQuantifiers) {
     EXPECT_EQ(LIBC_NAMESPACE::regcomp(&preg, pat, REG_EXTENDED), expected_err);
     LIBC_NAMESPACE::regfree(&preg);
   };
-  check_err("a{2}{2}", REG_BADRPT);
+  check_err("a{255}{255}", REG_ESPACE);
   check_err("a{1,2", REG_EBRACE);
   check_err("a{5,2}", REG_BADBR);
   check_err("a{256}", REG_BADBR);
@@ -755,7 +767,8 @@ TEST(LlvmLibcRegexTest, AnchoredWarmDfaAndCachedSubmatch) {
     check_warm("^foo$", REG_EXTENDED, "foo", REG_NOTEOL, REG_NOMATCH);
     check_warm("a$|^b", REG_EXTENDED, "xa", 0, 0);
     check_warm("a$|^b", REG_EXTENDED, "xa", REG_NOTEOL, REG_NOMATCH);
-    // Repeated anchored backreference prefilter mixing 0, REG_NOTBOL, REG_NOTEOL.
+    // Repeated anchored backreference prefilter mixing 0, REG_NOTBOL,
+    // REG_NOTEOL.
     {
       regex_t preg{};
       ASSERT_EQ(LIBC_NAMESPACE::regcomp(&preg, R"(^\(a\)\1$)", 0), 0);

@@ -546,15 +546,40 @@ constexpr bool at_branch_end(cpp::string_view rem, bool is_ere, size_t depth) {
          at_group_close(rem, is_ere, depth);
 }
 
-// Consumes one optional trailing quantifier ('*', '+'/'\+', '?'/'\?', or
-// '{m,n}'/'\{m,n\}') following a repeatable atom.
-ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
-                                              bool is_ere, ParsedNode atom,
-                                              ExprPool &pool,
-                                              SubmatchTree *submatch,
-                                              ExprId &prefix_atom) {
-  if (rem.starts_with('*')) {
-    rem.remove_prefix(1);
+enum class SimpleQuant : uint8_t { None, Star, Plus, Question };
+
+constexpr SimpleQuant combine_simple_quant(SimpleQuant a, SimpleQuant b) {
+  if (a == SimpleQuant::None)
+    return b;
+  if (a == SimpleQuant::Question && b == SimpleQuant::Question)
+    return SimpleQuant::Question;
+  if (a == SimpleQuant::Plus && b == SimpleQuant::Plus)
+    return SimpleQuant::Plus;
+  return SimpleQuant::Star;
+}
+
+ErrorOr<ParsedNode> materialize_prefix(ParsedNode atom, ExprPool &pool,
+                                       ExprId &prefix_atom) {
+  if (prefix_atom == INVALID_EXPR_ID)
+    return atom;
+  ErrorOr<ExprId> combined = pool.make_concat(prefix_atom, atom.expr);
+  if (!combined.has_value())
+    return Error(combined.error());
+  atom.expr = *combined;
+  prefix_atom = INVALID_EXPR_ID;
+  return atom;
+}
+
+ErrorOr<ParsedNode> apply_simple_quant(SimpleQuant q, ParsedNode atom,
+                                       ExprPool &pool, SubmatchTree *submatch,
+                                       ExprId &prefix_atom) {
+  if (q == SimpleQuant::None)
+    return atom;
+  ErrorOr<ParsedNode> mat = materialize_prefix(atom, pool, prefix_atom);
+  if (!mat.has_value())
+    return mat;
+  atom = *mat;
+  if (q == SimpleQuant::Star) {
     ErrorOr<ExprId> er = pool.make_star(atom.expr);
     if (!er.has_value())
       return Error(er.error());
@@ -572,8 +597,7 @@ ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
   // spine without an extra intermediate Concat(r, r*) node when r is itself a
   // Concat (e.g. (ab)+c folds into a . (b . ((ab)* . c))).  SubmatchTree keeps
   // a single Repeat(r, 1, REPEAT_INF) node so groups inside r are not cloned.
-  if (is_ere ? rem.starts_with('+') : rem.starts_with(R"(\+)")) {
-    rem.remove_prefix(is_ere ? 1 : 2);
+  if (q == SimpleQuant::Plus) {
     ErrorOr<ExprId> star = pool.make_star(atom.expr);
     if (!star.has_value())
       return Error(star.error());
@@ -587,24 +611,90 @@ ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
     }
     return ParsedNode{*star, sid, atom.backref_rep_exp};
   }
-  if (is_ere ? rem.starts_with('?') : rem.starts_with(R"(\?)")) {
-    rem.remove_prefix(is_ere ? 1 : 2);
-    ErrorOr<ExprId> er = pool.make_alt(EMPTY_STR_ID, atom.expr);
-    if (!er.has_value())
-      return Error(er.error());
-    SubmatchId sid = INVALID_SUBMATCH_ID;
-    if (submatch != nullptr) {
-      ErrorOr<SubmatchId> sr = submatch->make_repeat(atom.sub, 0, 1);
-      if (!sr.has_value())
-        return Error(sr.error());
-      sid = *sr;
-    }
-    return ParsedNode{*er, sid, atom.backref_rep_exp};
+  ErrorOr<ExprId> er = pool.make_alt(EMPTY_STR_ID, atom.expr);
+  if (!er.has_value())
+    return Error(er.error());
+  SubmatchId sid = INVALID_SUBMATCH_ID;
+  if (submatch != nullptr) {
+    ErrorOr<SubmatchId> sr = submatch->make_repeat(atom.sub, 0, 1);
+    if (!sr.has_value())
+      return Error(sr.error());
+    sid = *sr;
   }
-  if (is_ere ? (rem.size() >= 2 && rem[0] == '{' && internal::isdigit(rem[1]))
-             : rem.starts_with(R"(\{)"))
-    return parse_repeat_bounds(rem, is_ere, atom, pool, submatch, prefix_atom);
-  return atom;
+  return ParsedNode{*er, sid, atom.backref_rep_exp};
+}
+
+// Consumes optional trailing quantifier(s) ('*', '+'/'\+', '?'/'\?', or
+// '{m,n}'/'\{m,n\}') following a repeatable atom.
+//
+// Intentional glibc compatibility exception:
+// - In BRE, at most one quantifier is consumed; consecutive duplications are
+//   rejected with REG_BADRPT (matching glibc RE_CONTEXT_INVALID_DUP).
+// - In ERE, POSIX.1-2017 leaves consecutive quantifiers undefined, and glibc
+//   RE_SYNTAX_POSIX_EXTENDED (which omits RE_CONTEXT_INVALID_DUP) stacks them
+//   greedily.  Real Linux rules (such as libmagic's INTERNET_SHORTCUT) rely on
+//   this behaviour, so we stack consecutive ERE quantifiers greedily rather
+//   than returning REG_BADRPT (strict BSD) or treating trailing '?' as a
+//   POSIX.1-2024 minimal/non-greedy modifier.
+ErrorOr<ParsedNode> apply_trailing_quantifier(cpp::string_view &rem,
+                                              bool is_ere, ParsedNode atom,
+                                              ExprPool &pool,
+                                              SubmatchTree *submatch,
+                                              ExprId &prefix_atom) {
+  if (!is_ere) {
+    if (rem.starts_with('*')) {
+      rem.remove_prefix(1);
+      return apply_simple_quant(SimpleQuant::Star, atom, pool, submatch,
+                                prefix_atom);
+    }
+    if (rem.starts_with(R"(\+)")) {
+      rem.remove_prefix(2);
+      return apply_simple_quant(SimpleQuant::Plus, atom, pool, submatch,
+                                prefix_atom);
+    }
+    if (rem.starts_with(R"(\?)")) {
+      rem.remove_prefix(2);
+      return apply_simple_quant(SimpleQuant::Question, atom, pool, submatch,
+                                prefix_atom);
+    }
+    if (rem.starts_with(R"(\{)"))
+      return parse_repeat_bounds(rem, /*is_ere=*/false, atom, pool, submatch,
+                                 prefix_atom);
+    return atom;
+  }
+
+  // Collapse adjacent '*', '+', '?' quantifiers before allocating AST/Submatch
+  // nodes so long runs like "a????..." stay O(1) in AST depth and size.
+  SimpleQuant pending = SimpleQuant::None;
+  while (true) {
+    if (rem.starts_with('*')) {
+      rem.remove_prefix(1);
+      pending = combine_simple_quant(pending, SimpleQuant::Star);
+    } else if (rem.starts_with('+')) {
+      rem.remove_prefix(1);
+      pending = combine_simple_quant(pending, SimpleQuant::Plus);
+    } else if (rem.starts_with('?')) {
+      rem.remove_prefix(1);
+      pending = combine_simple_quant(pending, SimpleQuant::Question);
+    } else if (rem.size() >= 2 && rem[0] == '{' && internal::isdigit(rem[1])) {
+      ErrorOr<ParsedNode> flushed =
+          apply_simple_quant(pending, atom, pool, submatch, prefix_atom);
+      if (!flushed.has_value())
+        return flushed;
+      pending = SimpleQuant::None;
+      ErrorOr<ParsedNode> mat = materialize_prefix(*flushed, pool, prefix_atom);
+      if (!mat.has_value())
+        return mat;
+      ErrorOr<ParsedNode> rep = parse_repeat_bounds(
+          rem, /*is_ere=*/true, *mat, pool, submatch, prefix_atom);
+      if (!rep.has_value())
+        return rep;
+      atom = *rep;
+    } else {
+      break;
+    }
+  }
+  return apply_simple_quant(pending, atom, pool, submatch, prefix_atom);
 }
 
 // Bounded stack of parsed nodes with optional inline ExprId storage and lazy
